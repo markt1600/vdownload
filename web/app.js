@@ -534,7 +534,7 @@ function renderSaved(items, storage, health) {
     count.textContent = "";
     const d = document.createElement("div");
     d.className = "muted";
-    d.textContent = "No storage configured yet. Set NEW_READ_WRITE_TOKEN (+ NEW_STORE_ID) to enable the saved-downloads list.";
+    d.textContent = "No storage configured yet. Set BLOB_READ_WRITE_TOKEN and BLOB_STORE_ID for your private Blob store to enable the saved-downloads list.";
     grid.appendChild(d);
     return;
   }
@@ -583,7 +583,7 @@ function setStorageLine(health) {
   if (!health) { el.textContent = ""; el.className = "status storage"; return; }
   if (!health.enabled) {
     el.className = "status storage warn";
-    el.textContent = "Storage: not configured \u2014 set NEW_READ_WRITE_TOKEN (+ NEW_STORE_ID) to track downloads.";
+    el.textContent = "Storage: not configured \u2014 set BLOB_READ_WRITE_TOKEN and BLOB_STORE_ID to track downloads.";
     return;
   }
   const tok = health.token ? " \u00b7 token " + health.token : "";

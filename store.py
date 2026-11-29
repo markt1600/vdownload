@@ -22,10 +22,12 @@ def _env(*names, default=""):
                  if os.environ.get(n, "").strip()), default)
 
 
-BLOB_TOKEN = _env("NEW_READ_WRITE_TOKEN", "BLOB_READ_WRITE_TOKEN", "BLOB_TOKEN")
-BLOB_STORE_ID = _env("NEW_STORE_ID", "BLOB_STORE_ID")
+BLOB_TOKEN = _env("BLOB_READ_WRITE_TOKEN")
+BLOB_STORE_ID = _env("BLOB_STORE_ID")
+# BLOB_WEBHOOK_PUBLIC_KEY verifies incoming webhook signatures. There is no
+# webhook endpoint here; it is not a credential for Blob reads or writes.
 BLOB_BASE = _env("BLOB_BASE", default="https://vercel.com/api/blob").rstrip("/")
-BLOB_ACCESS = _env("BLOB_ACCESS", default="private")
+BLOB_ACCESS = "private"
 BLOB_KEY = "downloads.json"
 MAX_RECORDS = 2000
 MAX_ATTEMPTS = 5
@@ -46,16 +48,14 @@ def enabled():
 
 
 def _store_id():
-    if BLOB_ACCESS not in ("private", "public"):
-        raise StorageError("BLOB_ACCESS must be private or public")
     match = re.fullmatch(r"vercel_blob_rw_([A-Za-z0-9]+)_.+", BLOB_TOKEN)
     embedded = match.group(1).lower() if match else ""
     configured = BLOB_STORE_ID.removeprefix("store_").lower()
     if embedded and configured and embedded != configured:
-        raise StorageError("Blob token and NEW_STORE_ID/BLOB_STORE_ID refer to different stores")
+        raise StorageError("Blob token and BLOB_STORE_ID refer to different stores")
     store_id = embedded or configured
     if not re.fullmatch(r"[a-z0-9]+", store_id):
-        raise StorageError("Cannot identify Blob store; set NEW_STORE_ID or use a Vercel read/write token")
+        raise StorageError("Cannot identify Blob store; set BLOB_STORE_ID or use a Vercel read/write token")
     if BLOB_TOKEN.startswith("rdt_"):
         raise StorageError("A read/write token is required, not a read-only token")
     return store_id
@@ -89,10 +89,8 @@ def _error(operation, status, body):
 
 
 def _read(key):
-    # cache=0 is Vercel's origin-read option for private stores. Public stores
-    # can remain cached; the conditional write still prevents stale overwrites.
-    query = "cache=0" if BLOB_ACCESS == "private" else "v=" + uuid.uuid4().hex
-    status, body, headers = _request(_blob_url(key) + "?" + query, "GET")
+    # cache=0 reads private content directly from origin, bypassing CDN caches.
+    status, body, headers = _request(_blob_url(key) + "?cache=0", "GET")
     if status == 404:
         return None, None
     if status != 200:
@@ -207,7 +205,7 @@ def clear_downloads():
 def health():
     if not enabled():
         return {"ok": False, "enabled": False,
-                "detail": "no read/write token set (NEW_READ_WRITE_TOKEN)", "url": ""}
+                "detail": "no read/write token set (BLOB_READ_WRITE_TOKEN)", "url": ""}
     ok, detail = _last.get()
     return {"ok": ok, "enabled": True, "detail": detail}
 

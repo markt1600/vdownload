@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import runpy
 import unittest
 import urllib.error
 from email.message import Message
@@ -53,6 +55,21 @@ class BlobTransport:
 
 
 class StoreTests(unittest.TestCase):
+    def test_standard_environment_and_private_access(self):
+        with patch.dict(os.environ, {
+            "BLOB_READ_WRITE_TOKEN": "vercel_blob_rw_example_secret",
+            "BLOB_STORE_ID": "store_example",
+            "BLOB_WEBHOOK_PUBLIC_KEY": "webhook-key-not-a-storage-token",
+            "NEW_READ_WRITE_TOKEN": "stale-token",
+            "NEW_STORE_ID": "stale-store",
+            "BLOB_ACCESS": "public",
+        }, clear=True):
+            configured = runpy.run_path(store.__file__)
+        self.assertEqual(configured["BLOB_TOKEN"], "vercel_blob_rw_example_secret")
+        self.assertEqual(configured["BLOB_STORE_ID"], "store_example")
+        self.assertEqual(configured["BLOB_ACCESS"], "private")
+        self.assertEqual(configured["_store_id"](), "example")
+
     def setUp(self):
         self.settings = patch.multiple(store, BLOB_TOKEN="vercel_blob_rw_example_secret",
             BLOB_STORE_ID="", BLOB_ACCESS="private", BLOB_BASE="https://vercel.com/api/blob")

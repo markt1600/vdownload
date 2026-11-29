@@ -42,20 +42,19 @@ sending the site's `Referer` so CDNs that block other origins still work.
   screen entirely.
 - `ADMIN_PW` (optional) — the admin access code. Signing in with it opens the
   **Saved downloads** manager (below).
-- `NEW_READ_WRITE_TOKEN` (optional) — the Vercel Blob **read/write token** that
-  powers the Saved-downloads log. `BLOB_READ_WRITE_TOKEN` / `BLOB_TOKEN` are
-  accepted as fallbacks. Without it everything still works; the admin view just
+- `BLOB_READ_WRITE_TOKEN` — the Vercel Blob **read/write token** that
+  powers the Saved-downloads log. Without it downloads still work; the admin view
   shows "no storage configured".
-- `NEW_STORE_ID` (optional) — the Blob store id (`BLOB_STORE_ID` is also
-  accepted, with or without the `store_` prefix). A Vercel read/write token
+- `BLOB_STORE_ID` — the private Blob store id, with or without the `store_`
+  prefix. A Vercel read/write token
   already encodes its store; if supplied, this must identify the same store.
   A read-only token cannot save download history.
-- `BLOB_ACCESS` (optional, defaults to `private`) — must match the Blob store's
-  access setting. Use a **private** store for download history. Existing public
-  stores require `public`; their history is publicly accessible and cached
-  updates may take time to appear.
-- `NEW_WEBHOOK_PUBLIC_KEY` (optional) — not used by the app; Vercel issues it
-  for verifying Blob webhooks, but we read/write directly over the REST API.
+- `BLOB_WEBHOOK_PUBLIC_KEY` — may remain configured alongside the store
+  credentials. It verifies incoming Blob webhook signatures, but this app has
+  no webhook endpoint and does not use it for storage reads or writes.
+
+History storage always uses **private** access. The old `NEW_*` names and
+`BLOB_TOKEN` alias are not used; configure the standard `BLOB_*` variables above.
 
 ## Saved downloads (admin)
 
@@ -72,8 +71,9 @@ searching for it again.
   Existing `downloads.json` records remain readable. Updates use ETags and retry
   conflicts so concurrent downloads do not overwrite each other's records.
 - Setup: in the Vercel dashboard, add a **private** Blob store to the project,
-  copy its read/write token, and set `BLOB_READ_WRITE_TOKEN` (or
-  `NEW_READ_WRITE_TOKEN`). Redeploy after changing environment variables.
+  set `BLOB_READ_WRITE_TOKEN` and `BLOB_STORE_ID`. `BLOB_WEBHOOK_PUBLIC_KEY` can
+  remain configured but is not needed for history. Redeploy after changing
+  environment variables.
 - If downloads aren't showing up: the tab has a **storage health** line and a
   **Test storage** button. Click **Test storage** — it runs a write → read →
   conditional update → read → delete round trip using a unique temporary key
