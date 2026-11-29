@@ -42,9 +42,15 @@ sending the site's `Referer` so CDNs that block other origins still work.
   screen entirely.
 - `ADMIN_PW` (optional) — the admin access code. Signing in with it opens the
   **Saved downloads** manager (below).
-- `BLOB_READ_WRITE_TOKEN` (optional) — a Vercel Blob read/write token that
-  powers the Saved-downloads log. Without it everything still works; the admin
-  view just shows "no storage configured".
+- `NEW_READ_WRITE_TOKEN` (optional) — the Vercel Blob **read/write token** that
+  powers the Saved-downloads log. `BLOB_READ_WRITE_TOKEN` / `BLOB_TOKEN` are
+  accepted as fallbacks. Without it everything still works; the admin view just
+  shows "no storage configured".
+- `NEW_STORE_ID` (optional) — the Blob store id, sent as the
+  `x-vercel-blob-store-id` header. A read-*write* token already encodes its
+  store, but a read-*only* token needs this; set it to be safe.
+- `NEW_WEBHOOK_PUBLIC_KEY` (optional) — not used by the app; Vercel issues it
+  for verifying Blob webhooks, but we read/write directly over the REST API.
 
 ## Saved downloads (admin)
 
@@ -128,3 +134,8 @@ Then open <http://127.0.0.1:8378>. (Use a Chrome/Edge tab for the
   deploy.
 - The server does the downloading and concatenation but does **not** verify the
   result; that stays a feature of the local `pdownload` CLI.
+- If a **preview or download** fails with “no playable format” / “No video
+  formats found”, it is usually **temporary** — the site intermittently serves an
+  age-gate or a variant page (this happens a lot on PornHub) — so the server
+  automatically retries a couple of times before giving up. It can also mean the
+  video is premium, region-locked, or was removed; just try again in a moment.

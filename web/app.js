@@ -529,7 +529,7 @@ function renderSaved(items, storage, health) {
     count.textContent = "";
     const d = document.createElement("div");
     d.className = "muted";
-    d.textContent = "No storage configured yet. Set BLOB_READ_WRITE_TOKEN to enable the saved-downloads list.";
+    d.textContent = "No storage configured yet. Set NEW_READ_WRITE_TOKEN (+ NEW_STORE_ID) to enable the saved-downloads list.";
     grid.appendChild(d);
     return;
   }
@@ -578,16 +578,17 @@ function setStorageLine(health) {
   if (!health) { el.textContent = ""; el.className = "status storage"; return; }
   if (!health.enabled) {
     el.className = "status storage warn";
-    el.textContent = "Storage: not configured \u2014 set BLOB_READ_WRITE_TOKEN to track downloads.";
+    el.textContent = "Storage: not configured \u2014 set NEW_READ_WRITE_TOKEN (+ NEW_STORE_ID) to track downloads.";
     return;
   }
+  const tok = health.token ? " \u00b7 token " + health.token : "";
   if (health.ok) {
     el.className = "status storage ok";
-    el.textContent = "Storage: OK \u00b7 " + (health.detail || "read OK") + (health.url ? " \u00b7 " + health.url : "");
+    el.textContent = "Storage: OK \u00b7 " + (health.detail || "read OK") + tok;
   } else {
     el.className = "status storage warn";
     el.textContent = "Storage: problem \u2014 " + (health.detail || "unknown") +
-      ". Downloads may not be saved yet. Try \u201cTest storage\u201d.";
+      ". Downloads may not be saved yet. Try \u201cTest storage\u201d." + tok;
   }
 }
 

@@ -4,7 +4,9 @@ Ported from pdownload/gui.py: resolves a video *page* URL to a URL the browser
 can consume directly (a progressive MP4 file or an HLS playlist) via a cheap
 yt-dlp probe (no download), with the custom site extractors registered.
 """
+import time
 import threading
+import urllib.parse
 from collections import OrderedDict
 
 import yt_dlp
@@ -39,22 +41,72 @@ class StreamCache:
 STREAMS = StreamCache()
 
 
-def resolve_stream(url: str) -> dict:
+# yt-dlp intermittently gets a page with no extractable formats (an age-gate /
+# A-B variant / a cold CDN edge serving a different player). Those clear on
+# retry, so we treat a handful of failure signatures as transient and try again.
+_RETRYABLE_HINTS = (
+    "no video formats found",
+    "urlopen error", "timed out", "timeout",
+    "502 bad gateway", "503 service unavailable", "504 gateway",
+    "temporary failure in name resolution", "connection reset",
+)
+
+
+def _retryable(e: Exception) -> bool:
+    s = str(e).lower()
+    return any(h in s for h in _RETRYABLE_HINTS)
+
+
+def _friendly_error(e: Exception) -> str:
+    s = str(e).strip()
+    if "No video formats found" in s:
+        return ("could not read the video page: no playable format was found. This is "
+                "often temporary (the site served an age-gate or variant page) or the "
+                "video is premium / region-locked / removed -- try again, or use the "
+                "Download button.")
+    return f"could not read the video page: {type(e).__name__}: {s[:240]}"
+
+
+def _stream_headers(referer: str) -> dict:
+    rp = urllib.parse.urlparse(referer)
+    return {"User-Agent": dl.UA, "Accept-Language": "en-US,en;q=0.9",
+            "Referer": referer, "Origin": f"{rp.scheme}://{rp.netloc}"}
+
+
+def _probe(url: str, referer: str, download: bool, extra: dict):
+    """Run a yt-dlp probe with browser-like headers (the site's Referer/Origin)
+    and a couple of retries for the transient 'no formats' / network cases."""
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
+            "http_headers": _stream_headers(referer or url)}
+    opts.update(extra)
+    last_err = None
+    for attempt in range(3):
+        try:
+            with yt_dlp.YoutubeDL(opts) as y:
+                dl._register_custom_ie(y, dl.PornZogIE)
+                dl._register_custom_ie(y, dl.XmateurIE)
+                return y.extract_info(url, download=download) or {}
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if attempt < 2 and _retryable(e):
+                time.sleep(1 + attempt)
+            else:
+                break
+    raise last_err
+
+
+def resolve_stream(url: str, referer: str = "") -> dict:
     """Resolve a video page URL to a URL the browser can feed straight to a
     <video> element / download: a progressive file (MP4/...) or an HLS
     playlist. Returns {"url", "ext", "title", "hls"} or {"error": ...}."""
     hit = STREAMS.get(url)
     if hit is not None:
         return hit
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
-            "skip_download": True, "format": "best"}
     try:
-        with yt_dlp.YoutubeDL(opts) as y:
-            dl._register_custom_ie(y, dl.PornZogIE)
-            dl._register_custom_ie(y, dl.XmateurIE)
-            info = y.extract_info(url, download=False) or {}
+        info = _probe(url, referer, download=False,
+                      extra={"skip_download": True, "format": "best"})
     except Exception as e:
-        return {"error": f"could not read the video page: {type(e).__name__}: {e}"}
+        return {"error": _friendly_error(e)}
     surl = info.get("url") or ""
     ext = (info.get("ext") or "").lower()
     if not surl:  # fall back to the highest-quality single (video+audio) file
@@ -86,26 +138,15 @@ def download_video(url: str, referer: str, outdir: str):
     import os
     import glob
     import shutil
-    import urllib.parse
-    headers = {"User-Agent": dl.UA, "Accept-Language": "en-US,en;q=0.9"}
-    if referer:
-        rp = urllib.parse.urlparse(referer)
-        headers["Referer"] = referer
-        headers["Origin"] = f"{rp.scheme}://{rp.netloc}"
     has_ffmpeg = shutil.which("ffmpeg") is not None
     fmt = "bv*+ba/b" if has_ffmpeg else "b/bv*/ba"
-    opts = {
+    info = _probe(url, referer, download=True, extra={
         "format": fmt,
         "outtmpl": os.path.join(outdir, "%(id)s.%(ext)s"),
-        "quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True,
-        "http_headers": headers,
+        "noprogress": True,
         "retries": 3, "fragment_retries": 3,
         "overwrites": True,
-    }
-    with yt_dlp.YoutubeDL(opts) as y:
-        dl._register_custom_ie(y, dl.PornZogIE)
-        dl._register_custom_ie(y, dl.XmateurIE)
-        info = y.extract_info(url, download=True) or {}
+    })
     fd = info.get("requested_downloads") or []
     filepath = fd[0].get("filepath") if fd else None
     ext = (fd[0].get("ext") or "") if fd else ""

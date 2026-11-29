@@ -200,9 +200,10 @@ def search():
 def stream():
     req = request.get_json(silent=True) or {}
     url = (req.get("url") or "").strip()
+    ref = (req.get("ref") or "").strip() or url
     if not url.startswith(("http://", "https://")):
         return jsonify(ok=False, error="bad url"), 400
-    res = resolve_stream(url)
+    res = resolve_stream(url, ref)
     res["ok"] = "error" not in res
     return jsonify(res)
 

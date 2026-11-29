@@ -24,8 +24,16 @@ from datetime import datetime, timezone
 import urllib.request
 import urllib.error
 
-BLOB_TOKEN = (os.environ.get("BLOB_READ_WRITE_TOKEN")
+# Token: prefer the store's read-write token (NEW_READ_WRITE_TOKEN), fall back
+# to the older BLOB_* names for compatibility.
+BLOB_TOKEN = (os.environ.get("NEW_READ_WRITE_TOKEN")
+              or os.environ.get("BLOB_READ_WRITE_TOKEN")
               or os.environ.get("BLOB_TOKEN") or "").strip()
+# Store id: Vercel resolves the store either from a read-write token OR from the
+# x-vercel-blob-store-id header. We send the header whenever it's set, so a
+# read-only token (which doesn't embed the store id) works too.
+BLOB_STORE_ID = (os.environ.get("NEW_STORE_ID")
+                 or os.environ.get("BLOB_STORE_ID") or "").strip()
 # Overridable for local testing (e.g. point at a mock server).
 BLOB_BASE = os.environ.get("BLOB_BASE", "https://blob.vercel-storage.com").rstrip("/")
 BLOB_KEY = "downloads.json"
@@ -45,12 +53,40 @@ def _set_last(ok, detail):
     _last["detail"] = detail
 
 
+def _snippet(data) -> str:
+    """A short, single-line snippet of an HTTP response body, so failure
+    *reasons* (not just status codes) show up in the admin UI."""
+    if not data:
+        return ""
+    try:
+        t = data.decode("utf-8", "replace")
+    except Exception:
+        t = repr(data[:200])
+    return " ".join(t.split())[:200]
+
+
+def _token_desc() -> str:
+    """Non-secret description of the loaded token (prefix + length + kind) so
+    the admin can confirm the right one is set -- read-write vs read-only."""
+    if not BLOB_TOKEN:
+        return "no token"
+    if BLOB_TOKEN.startswith("rdwt_"):
+        kind = "read-write"
+    elif BLOB_TOKEN.startswith("rdt_"):
+        kind = "read-only"
+    else:
+        kind = "unknown kind"
+    return "%s\u2026 (len %d, %s)" % (BLOB_TOKEN[:6], len(BLOB_TOKEN), kind)
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _request(key: str, method: str, body: bytes = None):
     headers = {"Authorization": "Bearer " + BLOB_TOKEN}
+    if BLOB_STORE_ID:
+        headers["x-vercel-blob-store-id"] = BLOB_STORE_ID
     if body is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(BLOB_BASE + "/" + key, data=body,
@@ -90,14 +126,15 @@ def save_records(records: list) -> bool:
         return True
     body = json.dumps(records, ensure_ascii=False).encode("utf-8")
     try:
-        status, _ = _request(BLOB_KEY, "PUT", body)
+        status, resp = _request(BLOB_KEY, "PUT", body)
     except Exception as e:
         _set_last(False, "write error: %s: %s" % (type(e).__name__, e))
         return False
     if status in (200, 201):
         _set_last(True, "write OK")
         return True
-    _set_last(False, "write returned HTTP %s" % status)
+    _set_last(False, "write returned HTTP %s: %s"
+             % (status, _snippet(resp) or "(no body)"))
     return False
 
 
@@ -137,37 +174,51 @@ def health() -> dict:
     so by the time this is called there is a fresh result to surface."""
     if not enabled():
         return {"ok": False, "enabled": False,
-                "detail": "no BLOB_READ_WRITE_TOKEN set", "url": ""}
+                "detail": "no read/write token set (NEW_READ_WRITE_TOKEN)", "url": ""}
     return {"ok": bool(_last["ok"]), "enabled": True,
             "detail": _last["detail"] or "no read yet",
-            "url": BLOB_BASE + "/" + BLOB_KEY}
+            "url": BLOB_BASE + "/" + BLOB_KEY, "token": _token_desc()}
 
 
 def ping() -> dict:
     """A real write -> read -> delete round trip on a throwaway key. The admin
     "Test storage" button uses it to prove both directions actually work."""
     if not enabled():
-        return {"ok": False, "detail": "no BLOB_READ_WRITE_TOKEN set", "url": ""}
+        return {"ok": False, "detail": "no read/write token set (NEW_READ_WRITE_TOKEN)", "url": ""}
     key = "__vdownload_ping__"
     try:
-        status, _ = _request(key, "PUT", json.dumps({"t": _now_iso()}).encode())
+        status, resp = _request(key, "PUT", json.dumps({"t": _now_iso()}).encode())
     except Exception as e:
         return {"ok": False, "detail": "write error: %s: %s" % (type(e).__name__, e),
-                "url": BLOB_BASE}
+                "url": BLOB_BASE, "token": _token_desc()}
     if status not in (200, 201):
-        return {"ok": False, "detail": "write returned HTTP %s" % status,
-                "url": BLOB_BASE}
+        return {"ok": False, "detail": "write returned HTTP %s: %s"
+                          % (status, _snippet(resp) or "(no body)"),
+                "url": BLOB_BASE, "token": _token_desc()}
     try:
-        status2, _ = _request(key, "GET")
+        status2, resp2 = _request(key, "GET")
     except Exception as e:
         return {"ok": False, "detail": "read error after write: %s: %s" % (type(e).__name__, e),
-                "url": BLOB_BASE}
+                "url": BLOB_BASE, "token": _token_desc()}
     if status2 != 200:
-        return {"ok": False, "detail": "write HTTP %s but read HTTP %s" % (status, status2),
-                "url": BLOB_BASE}
+        return {"ok": False, "detail": "write HTTP %s but read HTTP %s: %s"
+                          % (status, status2, _snippet(resp2) or "(no body)"),
+                "url": BLOB_BASE, "token": _token_desc()}
     try:
         _request(key, "DELETE")
     except Exception:
         pass
     return {"ok": True, "detail": "write + read OK",
-            "url": BLOB_BASE + "/" + BLOB_KEY}
+            "url": BLOB_BASE + "/" + BLOB_KEY, "token": _token_desc()}
+
+
+if __name__ == "__main__":
+    # Local diagnostic: set the token, then run `python store.py` to see the
+    # exact Vercel response (status + body) and which token is loaded.
+    print("token :", _token_desc())
+    print("store :", BLOB_STORE_ID or "(none -- relying on the token)")
+    print("base  :", BLOB_BASE)
+    print("ping  :", json.dumps(ping(), ensure_ascii=False))
+    items = list_downloads()
+    print("count :", len(items))
+    print("health:", json.dumps(health(), ensure_ascii=False))
