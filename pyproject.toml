@@ -1,0 +1,16 @@
+[project]
+name = "vdownload"
+version = "0.1.0"
+description = "Private video downloader - pdownload reimagined as a Vercel web app"
+requires-python = ">=3.9"
+dependencies = [
+    "flask",
+    "yt-dlp>=2025.1.15",
+    # browser TLS-fingerprint impersonation; required by some extractors
+    # (impersonate=True) or video pages answer 410 Gone
+    "curl-cffi",
+]
+
+[tool.vercel]
+# WSGI entrypoint: the `application` object in app.py (Flask).
+entrypoint = "app:application"
