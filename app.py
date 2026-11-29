@@ -352,7 +352,7 @@ def download():
         shutil.rmtree(tmpdir, ignore_errors=True)
         return jsonify(ok=False, error=f"download failed: {type(e).__name__}: {e}"), 502
     # record this download in the admin log (best-effort; no-op if no blob store)
-    store.log_download(u,
+    recorded = store.log_download(u,
                        title=(request.args.get("title") or "").strip(),
                        thumb=(request.args.get("thumb") or "").strip(),
                        site=(request.args.get("site") or "").strip(),
@@ -379,6 +379,8 @@ def download():
     resp.headers["Content-Length"] = str(size)
     resp.headers["Accept-Ranges"] = "bytes"
     resp.headers["Cache-Control"] = "private, max-age=0"
+    resp.headers["X-Download-Recorded"] = (
+        "yes" if recorded else "failed" if store.enabled() else "disabled")
     return resp
 
 
@@ -388,9 +390,15 @@ def download():
 # that storage isn't set up.
 @app.route("/api/admin/downloads")
 def admin_downloads():
-    items = store.list_downloads()   # performs the read; populates store._last
-    return jsonify(ok=True, storage=store.enabled(),
+    try:
+        items = store.list_downloads()
+    except store.StorageError as exc:
+        return jsonify(ok=False, error=str(exc), storage=True,
+                       health=store.health()), 503
+    resp = jsonify(ok=True, storage=store.enabled(),
                    items=items, health=store.health())
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/api/admin/storage-test", methods=["POST"])
@@ -405,7 +413,8 @@ def admin_clear():
     if not store.enabled():
         return jsonify(ok=False,
                        error="no storage configured (set BLOB_READ_WRITE_TOKEN)"), 503
-    store.clear_downloads()
+    if not store.clear_downloads():
+        return jsonify(ok=False, error=store.health()["detail"]), 503
     return jsonify(ok=True, cleared=True)
 
 
