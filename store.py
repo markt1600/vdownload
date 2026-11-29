@@ -1,224 +1,243 @@
-"""Download log persistence for vdownload (Vercel Blob).
+"""Download history in Vercel Blob, with conditional read/modify/write.
 
-Every video the user downloads is recorded (its page URL + a little metadata)
-so the admin view can list them and re-download them later. The whole log is
-stored as a single JSON document in a Vercel Blob store, called through its
-REST API (no extra dependency -- just urllib). When no BLOB_READ_WRITE_TOKEN
-is configured the store is a graceful no-op, so the rest of the site keeps
-working.
-
-Vercel Blob REST API used here (private store, read/write token):
-    PUT    https://blob.vercel-storage.com/<key>   upload / overwrite
-    GET    https://blob.vercel-storage.com/<key>   download; 404 when missing
-    DELETE https://blob.vercel-storage.com/<key>   remove
-all with an `Authorization: Bearer <BLOB_READ_WRITE_TOKEN>` header.
-
-Failures from the read/write calls are captured in `health()` so the admin UI
-can explain why the list is empty (e.g. HTTP 403 means the token is wrong or is
-not a read/write token).
+Control-plane requests follow vercel/storage's Blob SDK (API version 13).
+Content reads use the store's delivery host, not the control-plane host.
+Private reads bypass the CDN; ETags protect updates across function instances.
 """
-import os
 import json
+import logging
+import os
+import re
+import time
+import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
-
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
 
-# Token: prefer the store's read-write token (NEW_READ_WRITE_TOKEN), fall back
-# to the older BLOB_* names for compatibility.
-BLOB_TOKEN = (os.environ.get("NEW_READ_WRITE_TOKEN")
-              or os.environ.get("BLOB_READ_WRITE_TOKEN")
-              or os.environ.get("BLOB_TOKEN") or "").strip()
-# Store id: Vercel resolves the store either from a read-write token OR from the
-# x-vercel-blob-store-id header. We send the header whenever it's set, so a
-# read-only token (which doesn't embed the store id) works too.
-BLOB_STORE_ID = (os.environ.get("NEW_STORE_ID")
-                 or os.environ.get("BLOB_STORE_ID") or "").strip()
-# Overridable for local testing (e.g. point at a mock server).
-BLOB_BASE = os.environ.get("BLOB_BASE", "https://blob.vercel-storage.com").rstrip("/")
+
+def _env(*names, default=""):
+    return next((os.environ[n].strip() for n in names
+                 if os.environ.get(n, "").strip()), default)
+
+
+BLOB_TOKEN = _env("BLOB_READ_WRITE_TOKEN")
+BLOB_STORE_ID = _env("BLOB_STORE_ID")
+# BLOB_WEBHOOK_PUBLIC_KEY verifies incoming webhook signatures. There is no
+# webhook endpoint here; it is not a credential for Blob reads or writes.
+BLOB_BASE = _env("BLOB_BASE", default="https://vercel.com/api/blob").rstrip("/")
+BLOB_ACCESS = "private"
 BLOB_KEY = "downloads.json"
-MAX_RECORDS = 2000   # safety cap so the store can't grow without bound
+MAX_RECORDS = 2000
+MAX_ATTEMPTS = 5
+_last = ContextVar("blob_health", default=(False, "no read yet"))
+logger = logging.getLogger(__name__)
 
 
-def enabled() -> bool:
+class StorageError(RuntimeError):
+    pass
+
+
+class Conflict(StorageError):
+    pass
+
+
+def enabled():
     return bool(BLOB_TOKEN)
 
 
-# Result of the most recent blob read/write, so failures aren't silent.
-_last = {"ok": None, "detail": ""}
+def _store_id():
+    match = re.fullmatch(r"vercel_blob_rw_([A-Za-z0-9]+)_.+", BLOB_TOKEN)
+    embedded = match.group(1).lower() if match else ""
+    configured = BLOB_STORE_ID.removeprefix("store_").lower()
+    if embedded and configured and embedded != configured:
+        raise StorageError("Blob token and BLOB_STORE_ID refer to different stores")
+    store_id = embedded or configured
+    if not re.fullmatch(r"[a-z0-9]+", store_id):
+        raise StorageError("Cannot identify Blob store; set BLOB_STORE_ID or use a Vercel read/write token")
+    if BLOB_TOKEN.startswith("rdt_"):
+        raise StorageError("A read/write token is required, not a read-only token")
+    return store_id
 
 
-def _set_last(ok, detail):
-    _last["ok"] = bool(ok)
-    _last["detail"] = detail
+def _blob_url(key):
+    return "https://%s.%s.blob.vercel-storage.com/%s" % (
+        _store_id(), BLOB_ACCESS, urllib.parse.quote(key, safe="/"))
 
 
-def _snippet(data) -> str:
-    """A short, single-line snippet of an HTTP response body, so failure
-    *reasons* (not just status codes) show up in the admin UI."""
-    if not data:
-        return ""
+def _request(url, method, body=None, headers=None):
+    hdr = {"Authorization": "Bearer " + BLOB_TOKEN}
+    hdr.update(headers or {})
+    req = urllib.request.Request(url, data=body, headers=hdr, method=method)
     try:
-        t = data.decode("utf-8", "replace")
-    except Exception:
-        t = repr(data[:200])
-    return " ".join(t.split())[:200]
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return response.status, response.read(), response.headers
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.code, exc.read(), exc.headers
+    except Exception as exc:
+        # Do not expose request objects or credentials in API errors/logs.
+        raise StorageError("Blob request failed (%s)" % type(exc).__name__) from None
 
 
-def _token_desc() -> str:
-    """Non-secret description of the loaded token (prefix + length + kind) so
-    the admin can confirm the right one is set -- read-write vs read-only."""
-    if not BLOB_TOKEN:
-        return "no token"
-    if BLOB_TOKEN.startswith("rdwt_"):
-        kind = "read-write"
-    elif BLOB_TOKEN.startswith("rdt_"):
-        kind = "read-only"
-    else:
-        kind = "unknown kind"
-    return "%s\u2026 (len %d, %s)" % (BLOB_TOKEN[:6], len(BLOB_TOKEN), kind)
+def _error(operation, status, body):
+    detail = " ".join(body.decode("utf-8", "replace").split())[:300]
+    if BLOB_TOKEN:
+        detail = detail.replace(BLOB_TOKEN, "[redacted]")
+    return StorageError("%s returned HTTP %s: %s" % (operation, status, detail))
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _request(key: str, method: str, body: bytes = None):
-    headers = {"Authorization": "Bearer " + BLOB_TOKEN}
-    if BLOB_STORE_ID:
-        headers["x-vercel-blob-store-id"] = BLOB_STORE_ID
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(BLOB_BASE + "/" + key, data=body,
-                                 headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-
-
-def load_records() -> list:
-    if not enabled():
-        return []
-    try:
-        status, data = _request(BLOB_KEY, "GET")
-    except Exception as e:
-        _set_last(False, "read error: %s: %s" % (type(e).__name__, e))
-        return []
+def _read(key):
+    # cache=0 reads private content directly from origin, bypassing CDN caches.
+    status, body, headers = _request(_blob_url(key) + "?cache=0", "GET")
     if status == 404:
-        _set_last(True, "read OK (empty)")
-        return []
+        return None, None
     if status != 200:
-        _set_last(False, "read returned HTTP %s" % status)
-        return []
-    _set_last(True, "read OK")
+        raise _error("read", status, body)
     try:
-        arr = json.loads(data.decode("utf-8") or "[]")
-    except Exception:
-        _set_last(False, "stored data is not a JSON list")
-        return []
-    return arr if isinstance(arr, list) else []
+        data = json.loads(body)
+    except (ValueError, UnicodeError):
+        raise StorageError("Stored data is not valid JSON") from None
+    etag = headers.get("ETag")
+    if not etag:
+        raise StorageError("Blob response has no ETag; refusing an unsafe update")
+    return data, etag
 
 
-def save_records(records: list) -> bool:
+def _put(key, data, etag=None):
+    headers = {"x-api-version": "13", "x-vercel-blob-store-id": _store_id(),
+               "x-vercel-blob-access": BLOB_ACCESS,
+               "x-add-random-suffix": "0", "x-allow-overwrite": "1" if etag else "0",
+               "x-cache-control-max-age": "60", "x-content-type": "application/json",
+               "Content-Type": "application/json"}
+    if etag:
+        headers["x-if-match"] = etag
+    url = BLOB_BASE + "/?" + urllib.parse.urlencode({"pathname": key})
+    status, body, _ = _request(url, "PUT", json.dumps(data, ensure_ascii=False).encode(), headers)
+    try:
+        result = json.loads(body)
+    except (ValueError, UnicodeError):
+        result = {}
+    error = result.get("error", {}) if isinstance(result, dict) else {}
+    code = error.get("code", "") if isinstance(error, dict) else ""
+    # Existing-blob errors use bad_request in the Blob API. This also handles
+    # two workers both observing a missing file before the first creation.
+    exists = not etag and status == 400 and "already exists" in str(error).lower()
+    if status in (409, 412) or code == "precondition_failed" or exists:
+        raise Conflict("History changed while saving")
+    if status not in (200, 201):
+        raise _error("write", status, body)
+
+
+def _delete(key):
+    status, body, _ = _request(BLOB_BASE + "/delete", "POST",
+        json.dumps({"urls": [_blob_url(key)]}).encode(),
+        {"Content-Type": "application/json", "x-api-version": "13",
+         "x-vercel-blob-store-id": _store_id()})
+    if status not in (200, 204):
+        raise _error("delete", status, body)
+
+
+def _records():
+    records, etag = _read(BLOB_KEY)
+    if records is None and etag is None:
+        return [], None
+    if not isinstance(records, list) or any(
+            not isinstance(r, dict) or not isinstance(r.get("url"), str) for r in records):
+        raise StorageError("Stored data is not a valid download list")
+    return records, etag
+
+
+def load_records():
     if not enabled():
-        return True
-    body = json.dumps(records, ensure_ascii=False).encode("utf-8")
+        return []
     try:
-        status, resp = _request(BLOB_KEY, "PUT", body)
-    except Exception as e:
-        _set_last(False, "write error: %s: %s" % (type(e).__name__, e))
+        records, _ = _records()
+        _last.set((True, "read OK"))
+        return records
+    except StorageError as exc:
+        _last.set((False, str(exc)))
+        raise
+
+
+def upsert(records, rec):
+    return ([rec] + [r for r in records if r.get("url") != rec.get("url")])[:MAX_RECORDS]
+
+
+def _update(transform):
+    if not enabled():
         return False
-    if status in (200, 201):
-        _set_last(True, "write OK")
-        return True
-    _set_last(False, "write returned HTTP %s: %s"
-             % (status, _snippet(resp) or "(no body)"))
-    return False
-
-
-def upsert(records: list, rec: dict) -> list:
-    """Return a new list with `rec` added/updated (keyed by url), most recent
-    first, capped at MAX_RECORDS. Pure (no I/O) so it's easy to test."""
-    out = [r for r in records if r.get("url") != rec.get("url")]
-    out.insert(0, rec)
-    return out[:MAX_RECORDS]
-
-
-def log_download(url: str, title: str = "", thumb: str = "",
-                 site: str = "", vid_id: str = "") -> None:
-    """Record a downloaded video. Best-effort: never raises."""
-    if not enabled() or not url:
-        return
     try:
-        rec = {"url": url, "title": title or "", "thumb": thumb or "",
-               "site": site or "", "id": vid_id or "", "added_at": _now_iso()}
-        save_records(upsert(load_records(), rec))
-    except Exception:
-        pass
+        for attempt in range(MAX_ATTEMPTS):
+            records, etag = _records()  # Failed reads never become an empty history.
+            try:
+                _put(BLOB_KEY, transform(records), etag)
+                _last.set((True, "write OK"))
+                return True
+            except Conflict:
+                if attempt == MAX_ATTEMPTS - 1:
+                    raise StorageError("History is busy; could not save after conflict retries")
+                time.sleep(0.05 * (attempt + 1))
+    except StorageError as exc:
+        _last.set((False, str(exc)))
+        logger.warning("Download history: %s", exc)
+        return False
 
 
-def list_downloads() -> list:
+def log_download(url, title="", thumb="", site="", vid_id=""):
+    if not url:
+        return False
+    rec = {"url": url, "title": title or "", "thumb": thumb or "",
+           "site": site or "", "id": vid_id or "",
+           "added_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    return _update(lambda records: upsert(records, rec))
+
+
+def list_downloads():
     return load_records()
 
 
-def clear_downloads() -> bool:
-    if not enabled():
-        return False
-    return save_records([])
+def clear_downloads():
+    return _update(lambda records: [])
 
 
-def health() -> dict:
-    """Report the most recent read result. The admin list performs a read first,
-    so by the time this is called there is a fresh result to surface."""
+def health():
     if not enabled():
         return {"ok": False, "enabled": False,
-                "detail": "no read/write token set (NEW_READ_WRITE_TOKEN)", "url": ""}
-    return {"ok": bool(_last["ok"]), "enabled": True,
-            "detail": _last["detail"] or "no read yet",
-            "url": BLOB_BASE + "/" + BLOB_KEY, "token": _token_desc()}
+                "detail": "no read/write token set (BLOB_READ_WRITE_TOKEN)", "url": ""}
+    ok, detail = _last.get()
+    return {"ok": ok, "enabled": True, "detail": detail}
 
 
-def ping() -> dict:
-    """A real write -> read -> delete round trip on a throwaway key. The admin
-    "Test storage" button uses it to prove both directions actually work."""
+def ping():
     if not enabled():
-        return {"ok": False, "detail": "no read/write token set (NEW_READ_WRITE_TOKEN)", "url": ""}
-    key = "__vdownload_ping__"
+        return health()
+    key = "__vdownload_ping__/" + uuid.uuid4().hex + ".json"
+    payload = {"nonce": uuid.uuid4().hex}
+    created = False
+    problem = None
     try:
-        status, resp = _request(key, "PUT", json.dumps({"t": _now_iso()}).encode())
-    except Exception as e:
-        return {"ok": False, "detail": "write error: %s: %s" % (type(e).__name__, e),
-                "url": BLOB_BASE, "token": _token_desc()}
-    if status not in (200, 201):
-        return {"ok": False, "detail": "write returned HTTP %s: %s"
-                          % (status, _snippet(resp) or "(no body)"),
-                "url": BLOB_BASE, "token": _token_desc()}
-    try:
-        status2, resp2 = _request(key, "GET")
-    except Exception as e:
-        return {"ok": False, "detail": "read error after write: %s: %s" % (type(e).__name__, e),
-                "url": BLOB_BASE, "token": _token_desc()}
-    if status2 != 200:
-        return {"ok": False, "detail": "write HTTP %s but read HTTP %s: %s"
-                          % (status, status2, _snippet(resp2) or "(no body)"),
-                "url": BLOB_BASE, "token": _token_desc()}
-    try:
-        _request(key, "DELETE")
-    except Exception:
-        pass
-    return {"ok": True, "detail": "write + read OK",
-            "url": BLOB_BASE + "/" + BLOB_KEY, "token": _token_desc()}
+        _put(key, payload)
+        created = True
+        actual, etag = _read(key)
+        if actual != payload:
+            raise StorageError("Storage test read did not match the written data")
+        payload["updated"] = True
+        _put(key, payload, etag)
+        actual, _ = _read(key)
+        if actual != payload:
+            raise StorageError("Storage test read did not match the updated data")
+    except StorageError as exc:
+        problem = str(exc)
+    finally:
+        if created:
+            try:
+                _delete(key)
+            except StorageError as exc:
+                problem = (problem + "; " if problem else "") + str(exc)
+    return {"ok": problem is None, "detail": problem or "write + read + update + delete OK"}
 
 
 if __name__ == "__main__":
-    # Local diagnostic: set the token, then run `python store.py` to see the
-    # exact Vercel response (status + body) and which token is loaded.
-    print("token :", _token_desc())
-    print("store :", BLOB_STORE_ID or "(none -- relying on the token)")
-    print("base  :", BLOB_BASE)
-    print("ping  :", json.dumps(ping(), ensure_ascii=False))
-    items = list_downloads()
-    print("count :", len(items))
-    print("health:", json.dumps(health(), ensure_ascii=False))
+    print(json.dumps(ping()))

@@ -42,15 +42,19 @@ sending the site's `Referer` so CDNs that block other origins still work.
   screen entirely.
 - `ADMIN_PW` (optional) — the admin access code. Signing in with it opens the
   **Saved downloads** manager (below).
-- `NEW_READ_WRITE_TOKEN` (optional) — the Vercel Blob **read/write token** that
-  powers the Saved-downloads log. `BLOB_READ_WRITE_TOKEN` / `BLOB_TOKEN` are
-  accepted as fallbacks. Without it everything still works; the admin view just
+- `BLOB_READ_WRITE_TOKEN` — the Vercel Blob **read/write token** that
+  powers the Saved-downloads log. Without it downloads still work; the admin view
   shows "no storage configured".
-- `NEW_STORE_ID` (optional) — the Blob store id, sent as the
-  `x-vercel-blob-store-id` header. A read-*write* token already encodes its
-  store, but a read-*only* token needs this; set it to be safe.
-- `NEW_WEBHOOK_PUBLIC_KEY` (optional) — not used by the app; Vercel issues it
-  for verifying Blob webhooks, but we read/write directly over the REST API.
+- `BLOB_STORE_ID` — the private Blob store id, with or without the `store_`
+  prefix. A Vercel read/write token
+  already encodes its store; if supplied, this must identify the same store.
+  A read-only token cannot save download history.
+- `BLOB_WEBHOOK_PUBLIC_KEY` — may remain configured alongside the store
+  credentials. It verifies incoming Blob webhook signatures, but this app has
+  no webhook endpoint and does not use it for storage reads or writes.
+
+History storage always uses **private** access. The old `NEW_*` names and
+`BLOB_TOKEN` alias are not used; configure the standard `BLOB_*` variables above.
 
 ## Saved downloads (admin)
 
@@ -63,13 +67,22 @@ searching for it again.
 - Normal users (`VD_PASS`) don't see the tab; only admins do.
 - The log lives in a Vercel Blob store as a single JSON document
   (`downloads.json`) — no database needed. Re-downloading the same URL updates
-  the entry instead of duplicating it.
-- Setup: in the Vercel dashboard, add a Blob store to the project, copy its
-  read/write token, and set `BLOB_READ_WRITE_TOKEN`. That's it.
+  the entry instead of duplicating it. The newest 2,000 unique URLs are retained.
+  Existing `downloads.json` records remain readable. Updates use ETags and retry
+  conflicts so concurrent downloads do not overwrite each other's records.
+- Setup: in the Vercel dashboard, add a **private** Blob store to the project,
+  set `BLOB_READ_WRITE_TOKEN` and `BLOB_STORE_ID`. `BLOB_WEBHOOK_PUBLIC_KEY` can
+  remain configured but is not needed for history. Redeploy after changing
+  environment variables.
 - If downloads aren't showing up: the tab has a **storage health** line and a
   **Test storage** button. Click **Test storage** — it runs a write → read →
-  delete round trip and reports exactly what's wrong (e.g. "write returned
+  conditional update → read → delete round trip using a unique temporary key
+  and reports what's wrong (e.g. "write returned
   HTTP 403" means the token is wrong or not set on that environment).
+- A failed history read is shown as an error and never used to replace the
+  existing history. A failed history write is logged by the server and shown
+  beside the downloaded file; the video download still succeeds. The history
+  records server-side download completion, before the browser saves the file.
 
 ## Deploying to Vercel
 
@@ -120,6 +133,15 @@ Then open <http://127.0.0.1:8378>. (Use a Chrome/Edge tab for the
 | `web/` | Front-end: `index.html`, `app.js`, `styles.css` |
 | `requirements.txt` | `flask`, `yt-dlp`, `curl-cffi` |
 | `vercel.json` | Function config (`maxDuration`, `memory`) |
+
+## Testing download history
+
+Run `python -m unittest discover -s tests -v` after installing requirements.
+Tests use a fake Blob HTTP transport and Flask's test client; no real tokens,
+media downloads, or production writes are needed. They cover both login roles,
+record creation and updates, concurrent writes, failed/corrupt reads, clearing,
+and storage-test cleanup. After deploying, use **Test storage** and download a
+video with `VD_PASS`, then sign in with `ADMIN_PW` and refresh the saved list.
 
 ## Notes & limits
 

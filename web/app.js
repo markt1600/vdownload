@@ -335,7 +335,7 @@ async function downloadToFile(dirHandle, fallbackName, url, onProgress) {
     if (onProgress) onProgress(got, total || 0);
   }
   await w.close();
-  return { fname, size: got };
+  return { fname, size: got, historyFailed: resp.headers.get("X-Download-Recorded") === "failed" };
 }
 
 // Build the /api/download query string for an item (shared by the folder and
@@ -380,7 +380,7 @@ async function downloadToDevice(base, url, onProgress) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-  return fname;
+  return { fname, historyFailed: resp.headers.get("X-Download-Recorded") === "failed" };
 }
 
 async function downloadItems(items) {
@@ -408,14 +408,16 @@ async function downloadItems(items) {
       setRow(row, "downloading\u2026", 0);
       const url = dlUrl(it, base);
       if (useFS) {
-        const { fname, size } = await downloadToFile(state.dirHandle, predName, url,
+        const { fname, size, historyFailed } = await downloadToFile(state.dirHandle, predName, url,
           (got, total) => setRowProgress(row, got, total));
         existing.add(fname);
-        setRow(row, "saved \u2713 " + fmtBytes(size) + "  \u2192  " + fname, 100);
+        setRow(row, "saved \u2713 " + fmtBytes(size) + "  \u2192  " + fname +
+          (historyFailed ? " (download history could not be saved)" : ""), 100);
       } else {
-        const fname = await downloadToDevice(base, url,
+        const { fname, historyFailed } = await downloadToDevice(base, url,
           (got, total) => setRowProgress(row, got, total));
-        setRow(row, "saved \u2713 \u2192 " + fname, 100);
+        setRow(row, "saved \u2713 \u2192 " + fname +
+          (historyFailed ? " (download history could not be saved)" : ""), 100);
       }
       done++;
     } catch (e) {
@@ -517,6 +519,9 @@ async function loadSaved() {
     status.textContent = "";
   } catch (e) {
     status.textContent = "error: " + e.message;
+    $("#saved-results").innerHTML = "";
+    $("#saved-count").textContent = "";
+    setStorageLine({ enabled: true, ok: false, detail: e.message });
   }
 }
 
@@ -529,7 +534,7 @@ function renderSaved(items, storage, health) {
     count.textContent = "";
     const d = document.createElement("div");
     d.className = "muted";
-    d.textContent = "No storage configured yet. Set NEW_READ_WRITE_TOKEN (+ NEW_STORE_ID) to enable the saved-downloads list.";
+    d.textContent = "No storage configured yet. Set BLOB_READ_WRITE_TOKEN and BLOB_STORE_ID for your private Blob store to enable the saved-downloads list.";
     grid.appendChild(d);
     return;
   }
@@ -578,7 +583,7 @@ function setStorageLine(health) {
   if (!health) { el.textContent = ""; el.className = "status storage"; return; }
   if (!health.enabled) {
     el.className = "status storage warn";
-    el.textContent = "Storage: not configured \u2014 set NEW_READ_WRITE_TOKEN (+ NEW_STORE_ID) to track downloads.";
+    el.textContent = "Storage: not configured \u2014 set BLOB_READ_WRITE_TOKEN and BLOB_STORE_ID to track downloads.";
     return;
   }
   const tok = health.token ? " \u00b7 token " + health.token : "";
