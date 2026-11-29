@@ -133,3 +133,30 @@ main { padding: 14px 18px 60px; flex: 1; }
 .storage { font-size: 12px; }
 .storage.ok { color: var(--ok); }
 .storage.warn { color: var(--err); }
+
+/* ---------------------------------------------------------- mobile / small */
+@media (max-width: 720px) {
+  body { font-size: 13px; }
+  .topbar { padding: 10px 12px; gap: 8px; }
+  .brand { font-size: 15px; }
+  #folder-name { max-width: 150px; }
+  .tabs { padding: 8px 12px 0; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .tab { padding: 7px 12px; font-size: 13px; white-space: nowrap; }
+  main { padding: 12px 12px 50px; }
+  .controls { gap: 6px; }
+  .controls input[type=text] { min-width: 120px; }
+  input, select, textarea { font-size: 16px; }   /* 16px stops iOS auto-zoom on focus */
+  .results-head { gap: 8px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .playbtn { width: 40px; height: 40px; font-size: 14px; }
+  .player-overlay { padding: 8px; }
+  .player-box { width: calc(100vw - 16px); max-width: calc(100vw - 16px); }
+  .player-head { flex-wrap: wrap; gap: 8px; padding: 8px 10px; }
+  .player-title { font-size: 12px; }
+  #player-dl, #player-close { padding: 4px 8px; font-size: 12px; }
+}
+@media (max-width: 420px) {
+  .grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .title { font-size: 12px; }
+  .dlrow { padding: 6px 8px; }
+}

@@ -15,6 +15,7 @@ const state = {
   role: "",             // "user" | "admin" (from /api/config)
   items: [],            // current search results
   downloading: false,
+  tab: "search",        // active tab name
 };
 
 // ------------------------------------------------------------------- helpers
@@ -61,6 +62,30 @@ function fmtBytes(n) {
   let i = 0, v = n;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + " " + u[i];
+}
+
+// Where downloads land: a chosen local folder (File System Access API) on
+// desktop, or the device's Downloads on phones / browsers without that API.
+function saveDest() {
+  return window.showDirectoryPicker ? "to folder" : "to device";
+}
+
+// Mobile / browsers without the File System Access API can't write into a
+// chosen folder, so hide the folder controls and make the download buttons say
+// "to device" instead of "to folder". Runs once at startup.
+function applyDeviceMode() {
+  const fs = !!window.showDirectoryPicker;
+  const dest = fs ? "to folder" : "to device";
+  const fb = document.querySelector(".folderbox");
+  if (fb) fb.style.display = fs ? "" : "none";
+  const se = document.getElementById("skip-existing");
+  if (se && se.closest) se.closest("label").style.display = fs ? "" : "none";
+  const pd = document.getElementById("player-dl");
+  if (pd) pd.textContent = "\u25bc Download " + dest;
+  const dd = document.getElementById("dl-direct");
+  if (dd) dd.textContent = "Download " + dest;
+  const ds = document.getElementById("dl-selected");
+  if (ds) ds.textContent = "Download selected " + dest;
 }
 
 // --------------------------------------------------------------------- login
@@ -120,7 +145,7 @@ function clearResults() {
   const selAll = $("#sel-all");
   if (selAll) selAll.checked = false;
   const dlSel = $("#dl-selected");
-  if (dlSel) { dlSel.disabled = true; dlSel.textContent = "Download selected to folder"; }
+  if (dlSel) { dlSel.disabled = true; dlSel.textContent = "Download selected " + saveDest(); }
 }
 
 async function doLogout() {
@@ -274,7 +299,7 @@ function updateSelCount() {
   btn.disabled = n === 0;
   btn.classList.toggle("ready", n > 0);
   btn.textContent =
-    n ? `Download ${n} to folder` : "Download selected to folder";
+    n ? `Download ${n} ${saveDest()}` : `Download selected ${saveDest()}`;
 }
 
 // ------------------------------------------------------------- download to folder
@@ -313,17 +338,63 @@ async function downloadToFile(dirHandle, fallbackName, url, onProgress) {
   return { fname, size: got };
 }
 
+// Build the /api/download query string for an item (shared by the folder and
+// device download paths).
+function dlUrl(it, base) {
+  return "/api/download?u=" + encodeURIComponent(it.url) +
+    "&ref=" + encodeURIComponent(it.url) +
+    "&name=" + encodeURIComponent(base) +
+    "&title=" + encodeURIComponent(it.title || "") +
+    "&site=" + encodeURIComponent(it.site || "") +
+    "&thumb=" + encodeURIComponent(it.thumb || "") +
+    "&id=" + encodeURIComponent(it.id || "");
+}
+
+// Device/mobile download: stream the bytes in (for the progress bar), then
+// trigger a normal browser download so the file lands on the user's device.
+// Used when the File System Access API (a chosen local folder) isn't available.
+async function downloadToDevice(base, url, onProgress) {
+  const resp = await fetch(url, { headers: authHeaders() });
+  if (!resp.ok) {
+    let msg = "HTTP " + resp.status;
+    try { const j = await resp.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
+    throw new Error(msg);
+  }
+  const total = parseInt(resp.headers.get("Content-Length") || "0", 10);
+  const fname = resp.headers.get("X-File-Name") || base + ".mp4";
+  const chunks = [];
+  let got = 0;
+  const reader = resp.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    got += value.length;
+    if (onProgress) onProgress(got, total || 0);
+  }
+  const blob = new Blob(chunks, { type: resp.headers.get("Content-Type") || "video/mp4" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  return fname;
+}
+
 async function downloadItems(items) {
   if (state.downloading || !items.length) return;
-  if (!(await ensureFolder())) return;
-  const skipExisting = $("#skip-existing").checked;
-  let existing = new Set();
-  if (skipExisting) existing = await listFolderFiles();
+  const useFS = !!window.showDirectoryPicker;
+  if (useFS && !(await ensureFolder())) return;
   state.downloading = true;
   $("#dl-list").innerHTML = "";
   const dlStatus = $("#dl-status");
-  dlStatus.textContent = `Downloading ${items.length} video(s) into \u201c${state.dirHandle.name}\u201d\u2026`;
+  const dest = useFS ? `\u201c${state.dirHandle.name}\u201d` : "your device";
+  dlStatus.textContent = `Downloading ${items.length} video(s) into ${dest}\u2026`;
 
+  const skipExisting = useFS && $("#skip-existing").checked;
+  let existing = skipExisting ? await listFolderFiles() : new Set();
   let done = 0, failed = 0, skipped = 0;
   for (const it of items) {
     const row = addDlRow(it);
@@ -335,17 +406,17 @@ async function downloadItems(items) {
         skipped++; continue;
       }
       setRow(row, "downloading\u2026", 0);
-      const url = "/api/download?u=" + encodeURIComponent(it.url) +
-        "&ref=" + encodeURIComponent(it.url) +
-        "&name=" + encodeURIComponent(base) +
-        "&title=" + encodeURIComponent(it.title || "") +
-        "&site=" + encodeURIComponent(it.site || "") +
-        "&thumb=" + encodeURIComponent(it.thumb || "") +
-        "&id=" + encodeURIComponent(it.id || "");
-      const { fname, size } = await downloadToFile(state.dirHandle, predName, url,
-        (got, total) => setRowProgress(row, got, total));
-      existing.add(fname);
-      setRow(row, "saved \u2713 " + fmtBytes(size) + "  \u2192  " + fname, 100);
+      const url = dlUrl(it, base);
+      if (useFS) {
+        const { fname, size } = await downloadToFile(state.dirHandle, predName, url,
+          (got, total) => setRowProgress(row, got, total));
+        existing.add(fname);
+        setRow(row, "saved \u2713 " + fmtBytes(size) + "  \u2192  " + fname, 100);
+      } else {
+        const fname = await downloadToDevice(base, url,
+          (got, total) => setRowProgress(row, got, total));
+        setRow(row, "saved \u2713 \u2192 " + fname, 100);
+      }
       done++;
     } catch (e) {
       setRow(row, "error: " + e.message, 0);
@@ -356,7 +427,8 @@ async function downloadItems(items) {
   const parts = [`${done} saved`];
   if (skipped) parts.push(`${skipped} skipped`);
   if (failed) parts.push(`${failed} failed`);
-  dlStatus.textContent = `Finished \u2014 ${parts.join(", ")} \u2014 in \u201c${state.dirHandle.name}\u201d.`;
+  dlStatus.textContent = `Finished \u2014 ${parts.join(", ")} \u2014 in ${dest}.`;
+  if (state.tab === "saved") loadSaved();
 }
 
 function addDlRow(it) {
@@ -404,6 +476,7 @@ async function doDirect() {
 
 // ----------------------------------------------------------------------- tabs
 function activateTab(which) {
+  state.tab = which;
   document.querySelectorAll(".tab").forEach((t) =>
     t.classList.toggle("active", t.dataset.tab === which));
   show($("#tab-search"), which === "search");
@@ -649,6 +722,7 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("#player-overlay").classList.contains("hidden")) closePlayer();
   });
+  applyDeviceMode();
   initTabs();
 }
 

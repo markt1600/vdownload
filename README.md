@@ -29,6 +29,9 @@ sending the site's `Referer` so CDNs that block other origins still work.
 - **Click to play.** Click any thumbnail (or its ▶) to preview the video right
   in the browser — the server streams it through (progressive MP4, or HLS via
   hls.js) with the site's Referer, so you can watch before you download.
+- **Works on a phone too.** On mobile browsers (which can't pick a local folder)
+  the same buttons save straight to the device's Downloads folder, and you can tap
+  any thumbnail to preview the video before downloading.
 - **Nothing is stored on the server.** The server only resolves URLs and passes
   media through; the files land on your machine.
 
