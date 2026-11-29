@@ -26,6 +26,9 @@ sending the site's `Referer` so CDNs that block other origins still work.
   want, and click **“Download … to folder”** — or use the **Direct URL** tab to
   paste video page URLs. Each video is downloaded by the server as a real, playable file and
   written into your chosen folder as `Title [id].mp4` (`.ts` for a few MPEG-TS HLS sources).
+- **Click to play.** Click any thumbnail (or its ▶) to preview the video right
+  in the browser — the server streams it through (progressive MP4, or HLS via
+  hls.js) with the site's Referer, so you can watch before you download.
 - **Nothing is stored on the server.** The server only resolves URLs and passes
   media through; the files land on your machine.
 
@@ -97,7 +100,7 @@ Then open <http://127.0.0.1:8378>. (Use a Chrome/Edge tab for the
 
 | File | Purpose |
 |------|---------|
-| `app.py` | Flask app: front-end + `/api/config`, `/api/login`, `/api/search`, `/api/stream`, `/api/download`, `/api/video`, `/api/img` |
+| `app.py` | Flask app: front-end + `/api/config`, `/api/login`, `/api/search`, `/api/stream`, `/api/playlist`, `/api/download`, `/api/video`, `/api/img` |
 | `download.py` | Copied from `pdownload` — site search parsers + custom yt-dlp extractors |
 | `streamlib.py` | `resolve_stream()` + `download_video()` + LRU cache (ported from `pdownload/gui.py`) |
 | `store.py` | Saved-downloads log via the Vercel Blob REST API (no extra dependency) |

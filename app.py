@@ -76,7 +76,7 @@ def _current_role():
 def _gate():
     p = request.path
     # public: the front-end assets and the login endpoint
-    if p in ("/", "/app.js", "/styles.css") or p.startswith(("/favicon", "/api/login")):
+    if p in ("/", "/app.js", "/styles.css", "/hls.min.js") or p.startswith(("/favicon", "/api/login")):
         return None
     if p.startswith("/api/"):
         role = _current_role()
@@ -101,6 +101,11 @@ def app_js():
 @app.route("/styles.css")
 def styles():
     return send_from_directory(WEB_DIR, "styles.css", mimetype="text/css")
+
+
+@app.route("/hls.min.js")
+def hls_js():
+    return send_from_directory(WEB_DIR, "hls.min.js", mimetype="text/javascript")
 
 
 # ------------------------------------------------------------------------ auth
@@ -203,22 +208,33 @@ def stream():
 
 
 # ----------------------------------------------------------------- media proxy
-def _proxy(url: str, referer: str, timeout: int, cap: int = 0):
-    """Fetch `url` from the CDN with the site's Referer (some CDNs require it)
-    and forward the bytes, honouring Range for seeking. `cap` optionally limits
-    how many bytes to read (used for thumbnails)."""
+def _proxy_headers(referer: str) -> dict:
     headers = {"User-Agent": dl.UA, "Accept": "*/*",
                "Accept-Language": "en-US,en;q=0.9"}
     if referer:
         rp = urllib.parse.urlparse(referer)
         headers["Referer"] = referer
         headers["Origin"] = f"{rp.scheme}://{rp.netloc}"
+    return headers
+
+
+def _open_upstream(url: str, referer: str, timeout: int, extra: dict = None):
+    headers = _proxy_headers(referer)
+    if extra:
+        headers.update(extra)
+    reqobj = urllib.request.Request(url, headers=headers, method="GET")
+    return urllib.request.urlopen(reqobj, timeout=timeout)
+
+
+def _proxy(url: str, referer: str, timeout: int, cap: int = 0):
+    """Fetch `url` from the CDN and forward the bytes, honouring Range for
+    seeking (used by <video>). `cap` optionally limits bytes read (thumbnails)."""
+    extra = {}
     rng = request.headers.get("Range")
     if rng:
-        headers["Range"] = rng
-    reqobj = urllib.request.Request(url, headers=headers, method="GET")
+        extra["Range"] = rng
     try:
-        up = urllib.request.urlopen(reqobj, timeout=timeout)
+        up = _open_upstream(url, referer, timeout, extra)
     except urllib.error.HTTPError as e:
         code = e.code if 400 <= e.code < 500 else 502
         return jsonify(ok=False, error=f"upstream returned {e.code}"), code
@@ -253,6 +269,66 @@ def img():
     if not u.startswith(("http://", "https://")):
         return jsonify(ok=False, error="bad url"), 400
     return _proxy(u, ref, timeout=30, cap=6 * 1024 * 1024)
+
+
+# ------------------------------------------------- click-to-play playlist proxy
+# For HLS videos the browser can't fetch the segments itself (the CDN checks the
+# Referer, which the browser can't set). So we serve the .m3u8 back with every
+# URI rewritten to go through our own proxy: playlist URIs re-enter /api/playlist
+# (which rewrites them too) and segment URIs enter /api/video (which sends the
+# Referer). hls.js then plays it as if everything were on our own origin.
+def _rewrite_uri(uri: str, base: str, ref: str, force_playlist: bool = False) -> str:
+    absu = urllib.parse.urljoin(base, uri)
+    is_playlist = force_playlist or absu.split("?")[0].lower().endswith(".m3u8")
+    kind = "playlist" if is_playlist else "video"
+    return "/api/" + kind + "?u=" + urllib.parse.quote(absu, safe="") \
+        + "&ref=" + urllib.parse.quote(ref, safe="")
+
+
+def _rewrite_playlist(text: str, base: str, ref: str) -> str:
+    out = []
+    next_is_variant = False
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            out.append(line)
+            continue
+        if s.startswith("#"):
+            if s.startswith("#EXT-X-STREAM-INF"):
+                next_is_variant = True
+            if 'URI="' in s:
+                s = re.sub(r'URI="([^"]+)"',
+                           lambda m: 'URI="' + _rewrite_uri(m.group(1), base, ref) + '"',
+                           s)
+            out.append(s)
+            continue
+        # a bare URI line: a variant playlist (right after #EXT-X-STREAM-INF) or a segment
+        out.append(_rewrite_uri(s, base, ref, next_is_variant))
+        next_is_variant = False
+    return "\n".join(out) + "\n"
+
+
+@app.route("/api/playlist")
+def playlist():
+    u = (request.args.get("u") or "").strip()
+    ref = (request.args.get("ref") or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return jsonify(ok=False, error="bad url"), 400
+    try:
+        up = _open_upstream(u, ref, timeout=30)
+    except urllib.error.HTTPError as e:
+        code = e.code if 400 <= e.code < 500 else 502
+        return jsonify(ok=False, error=f"upstream returned {e.code}"), code
+    except Exception as e:
+        return jsonify(ok=False, error=f"upstream fetch failed: {type(e).__name__}"), 502
+    with up:
+        text = up.read().decode("utf-8", "replace")
+    if not text.lstrip().startswith("#EXTM3U"):
+        return jsonify(ok=False, error="not an m3u8 playlist"), 400
+    rewritten = _rewrite_playlist(text, u, ref)
+    resp = Response(rewritten, mimetype="application/vnd.apple.mpegurl")
+    resp.headers["Cache-Control"] = "private, max-age=300"
+    return resp
 
 
 # --------------------------------------------------------- real video download

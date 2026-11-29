@@ -91,6 +91,21 @@
     </main>
   </div>
 
+  <!-- click-to-play overlay -->
+  <div id="player-overlay" class="player-overlay hidden">
+    <div class="player-box">
+      <div class="player-head">
+        <span id="player-title" class="player-title"></span>
+        <div class="spacer"></div>
+        <button id="player-dl" class="ghost small">&#9660; Download to folder</button>
+        <button id="player-close" class="ghost small" aria-label="Close">&times;</button>
+      </div>
+      <video id="player" controls playsinline preload="metadata"></video>
+      <div id="player-status" class="status"></div>
+    </div>
+  </div>
+
+  <script src="/hls.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

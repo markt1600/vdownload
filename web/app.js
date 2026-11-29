@@ -126,6 +126,7 @@ async function doLogout() {
   localStorage.removeItem("vd_token");
   state.token = "";
   clearResults();
+  closePlayer();
   showLogin();
 }
 
@@ -228,6 +229,7 @@ function renderResults() {
     const dur = document.createElement("span");
     dur.className = "dur"; dur.textContent = it.duration || "";
     thumb.appendChild(dur);
+    makeThumbPlay(thumb, it);
     card.appendChild(thumb);
 
     const body = document.createElement("div"); body.className = "cardbody";
@@ -473,6 +475,7 @@ function renderSaved(items, storage) {
       img.onerror = () => { img.style.opacity = 0.25; };
       thumb.appendChild(img);
     }
+    makeThumbPlay(thumb, it);
     card.appendChild(thumb);
     const body = document.createElement("div"); body.className = "cardbody";
     const title = document.createElement("div");
@@ -507,6 +510,81 @@ async function clearSaved() {
   }
 }
 
+// ------------------------------------------------------------ click to play
+let playerItem = null;    // item currently in the player modal
+let hlsInstance = null;   // active Hls.js instance (HLS videos only)
+
+function makeThumbPlay(thumbEl, item) {
+  thumbEl.style.cursor = "pointer";
+  const btn = document.createElement("button");
+  btn.className = "playbtn";
+  btn.title = "Play";
+  btn.innerHTML = "&#9654;";
+  btn.onclick = (e) => { e.stopPropagation(); playVideo(item); };
+  thumbEl.appendChild(btn);
+  thumbEl.onclick = () => playVideo(item);
+}
+
+function teardownHls() {
+  if (hlsInstance) { try { hlsInstance.destroy(); } catch (e) { /* ignore */ } hlsInstance = null; }
+}
+
+async function playVideo(item) {
+  if (!item || !item.url) return;
+  playerItem = item;
+  const overlay = $("#player-overlay");
+  const video = $("#player");
+  const status = $("#player-status");
+  $("#player-title").textContent = item.title || item.url;
+  show(overlay, true);
+  status.textContent = "Loading\u2026";
+  teardownHls();
+  video.pause();
+  try {
+    const res = await api("/api/stream", { method: "POST", body: { url: item.url } });
+    if (res.error) throw new Error(res.error);
+    if (res.title) $("#player-title").textContent = res.title;
+    if (res.hls) {
+      if (window.Hls && window.Hls.isSupported()) {
+        const src = "/api/playlist?u=" + encodeURIComponent(res.url) +
+          "&ref=" + encodeURIComponent(item.url);
+        const hls = new Hls({ maxBufferLength: 30 });
+        hls.on(Hls.Events.ERROR, (_e, data) => {
+          if (!data.fatal) return;
+          status.textContent = "Playback problem: " + (data.details || data.type || "error");
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+          else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        });
+        hls.loadSource(src);
+        hls.attachMedia(video);
+        hlsInstance = hls;
+      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = res.url;   // native HLS (e.g. Safari)
+      } else {
+        throw new Error("HLS playback isn't supported in this browser");
+      }
+    } else {
+      video.src = "/api/video?u=" + encodeURIComponent(res.url) +
+        "&ref=" + encodeURIComponent(item.url);
+    }
+    status.textContent = "";
+    const p = video.play();
+    if (p && p.catch) p.catch(() => { /* autoplay was blocked; user can press play */ });
+  } catch (e) {
+    status.textContent = "error: " + e.message;
+  }
+}
+
+function closePlayer() {
+  teardownHls();
+  const video = $("#player");
+  video.pause();
+  try { video.removeAttribute("src"); video.load(); } catch (e) { /* ignore */ }
+  show($("#player-overlay"), false);
+  $("#player-status").textContent = "";
+  playerItem = null;
+}
+
 // ----------------------------------------------------------------------- boot
 function wire() {
   $("#login-btn").onclick = doLogin;
@@ -519,6 +597,14 @@ function wire() {
   $("#dl-direct").onclick = doDirect;
   $("#saved-refresh").onclick = loadSaved;
   $("#saved-clear").onclick = clearSaved;
+  $("#player-close").onclick = closePlayer;
+  $("#player-dl").onclick = () => { if (playerItem) downloadItems([playerItem]); };
+  $("#player-overlay").addEventListener("click", (e) => {
+    if (e.target === $("#player-overlay")) closePlayer();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#player-overlay").classList.contains("hidden")) closePlayer();
+  });
   initTabs();
 }
 
