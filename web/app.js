@@ -99,10 +99,24 @@ async function loadConfig() {
   }
 }
 
+function clearResults() {
+  state.items = [];
+  $("#results").innerHTML = "";
+  $("#count").textContent = "";
+  $("#search-status").textContent = "";
+  $("#dl-list").innerHTML = "";
+  $("#dl-status").textContent = "";
+  const selAll = $("#sel-all");
+  if (selAll) selAll.checked = false;
+  const dlSel = $("#dl-selected");
+  if (dlSel) { dlSel.disabled = true; dlSel.textContent = "Download selected to folder"; }
+}
+
 async function doLogout() {
   try { await api("/api/logout", { method: "POST" }); } catch (e) { /* ignore */ }
   localStorage.removeItem("vd_token");
   state.token = "";
+  clearResults();
   showLogin();
 }
 
