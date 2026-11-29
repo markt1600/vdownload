@@ -8,9 +8,14 @@ is configured the store is a graceful no-op, so the rest of the site keeps
 working.
 
 Vercel Blob REST API used here (private store, read/write token):
-    PUT https://blob.vercel-storage.com/<key>   upload / overwrite
-    GET https://blob.vercel-storage.com/<key>   download; 404 when missing
-both with an `Authorization: Bearer <BLOB_READ_WRITE_TOKEN>` header.
+    PUT    https://blob.vercel-storage.com/<key>   upload / overwrite
+    GET    https://blob.vercel-storage.com/<key>   download; 404 when missing
+    DELETE https://blob.vercel-storage.com/<key>   remove
+all with an `Authorization: Bearer <BLOB_READ_WRITE_TOKEN>` header.
+
+Failures from the read/write calls are captured in `health()` so the admin UI
+can explain why the list is empty (e.g. HTTP 403 means the token is wrong or is
+not a read/write token).
 """
 import os
 import json
@@ -31,15 +36,24 @@ def enabled() -> bool:
     return bool(BLOB_TOKEN)
 
 
+# Result of the most recent blob read/write, so failures aren't silent.
+_last = {"ok": None, "detail": ""}
+
+
+def _set_last(ok, detail):
+    _last["ok"] = bool(ok)
+    _last["detail"] = detail
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _request(method: str, body: bytes = None):
+def _request(key: str, method: str, body: bytes = None):
     headers = {"Authorization": "Bearer " + BLOB_TOKEN}
     if body is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(BLOB_BASE + "/" + BLOB_KEY, data=body,
+    req = urllib.request.Request(BLOB_BASE + "/" + key, data=body,
                                  headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -52,16 +66,21 @@ def load_records() -> list:
     if not enabled():
         return []
     try:
-        status, data = _request("GET")
-    except Exception:
+        status, data = _request(BLOB_KEY, "GET")
+    except Exception as e:
+        _set_last(False, "read error: %s: %s" % (type(e).__name__, e))
         return []
     if status == 404:
+        _set_last(True, "read OK (empty)")
         return []
     if status != 200:
+        _set_last(False, "read returned HTTP %s" % status)
         return []
+    _set_last(True, "read OK")
     try:
         arr = json.loads(data.decode("utf-8") or "[]")
     except Exception:
+        _set_last(False, "stored data is not a JSON list")
         return []
     return arr if isinstance(arr, list) else []
 
@@ -71,10 +90,15 @@ def save_records(records: list) -> bool:
         return True
     body = json.dumps(records, ensure_ascii=False).encode("utf-8")
     try:
-        status, _ = _request("PUT", body)
-    except Exception:
+        status, _ = _request(BLOB_KEY, "PUT", body)
+    except Exception as e:
+        _set_last(False, "write error: %s: %s" % (type(e).__name__, e))
         return False
-    return status in (200, 201)
+    if status in (200, 201):
+        _set_last(True, "write OK")
+        return True
+    _set_last(False, "write returned HTTP %s" % status)
+    return False
 
 
 def upsert(records: list, rec: dict) -> list:
@@ -106,3 +130,44 @@ def clear_downloads() -> bool:
     if not enabled():
         return False
     return save_records([])
+
+
+def health() -> dict:
+    """Report the most recent read result. The admin list performs a read first,
+    so by the time this is called there is a fresh result to surface."""
+    if not enabled():
+        return {"ok": False, "enabled": False,
+                "detail": "no BLOB_READ_WRITE_TOKEN set", "url": ""}
+    return {"ok": bool(_last["ok"]), "enabled": True,
+            "detail": _last["detail"] or "no read yet",
+            "url": BLOB_BASE + "/" + BLOB_KEY}
+
+
+def ping() -> dict:
+    """A real write -> read -> delete round trip on a throwaway key. The admin
+    "Test storage" button uses it to prove both directions actually work."""
+    if not enabled():
+        return {"ok": False, "detail": "no BLOB_READ_WRITE_TOKEN set", "url": ""}
+    key = "__vdownload_ping__"
+    try:
+        status, _ = _request(key, "PUT", json.dumps({"t": _now_iso()}).encode())
+    except Exception as e:
+        return {"ok": False, "detail": "write error: %s: %s" % (type(e).__name__, e),
+                "url": BLOB_BASE}
+    if status not in (200, 201):
+        return {"ok": False, "detail": "write returned HTTP %s" % status,
+                "url": BLOB_BASE}
+    try:
+        status2, _ = _request(key, "GET")
+    except Exception as e:
+        return {"ok": False, "detail": "read error after write: %s: %s" % (type(e).__name__, e),
+                "url": BLOB_BASE}
+    if status2 != 200:
+        return {"ok": False, "detail": "write HTTP %s but read HTTP %s" % (status, status2),
+                "url": BLOB_BASE}
+    try:
+        _request(key, "DELETE")
+    except Exception:
+        pass
+    return {"ok": True, "detail": "write + read OK",
+            "url": BLOB_BASE + "/" + BLOB_KEY}

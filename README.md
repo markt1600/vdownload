@@ -57,6 +57,10 @@ searching for it again.
   the entry instead of duplicating it.
 - Setup: in the Vercel dashboard, add a Blob store to the project, copy its
   read/write token, and set `BLOB_READ_WRITE_TOKEN`. That's it.
+- If downloads aren't showing up: the tab has a **storage health** line and a
+  **Test storage** button. Click **Test storage** — it runs a write → read →
+  delete round trip and reports exactly what's wrong (e.g. "write returned
+  HTTP 403" means the token is wrong or not set on that environment).
 
 ## Deploying to Vercel
 

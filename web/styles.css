@@ -128,3 +128,8 @@ main { padding: 14px 18px 60px; flex: 1; }
 }
 .player-box video { width: 100%; aspect-ratio: 16 / 9; background: #000; display: block; }
 #player-status { padding: 8px 12px; }
+
+/* storage health line (admin saved tab) */
+.storage { font-size: 12px; }
+.storage.ok { color: var(--ok); }
+.storage.warn { color: var(--err); }

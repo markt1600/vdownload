@@ -387,8 +387,16 @@ def download():
 # that storage isn't set up.
 @app.route("/api/admin/downloads")
 def admin_downloads():
+    items = store.list_downloads()   # performs the read; populates store._last
     return jsonify(ok=True, storage=store.enabled(),
-                   items=store.list_downloads())
+                   items=items, health=store.health())
+
+
+@app.route("/api/admin/storage-test", methods=["POST"])
+def storage_test():
+    """Full write->read->delete round trip so the admin can confirm the blob
+    store and token actually work end to end."""
+    return jsonify(result=store.ping())
 
 
 @app.route("/api/admin/clear", methods=["POST"])

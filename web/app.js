@@ -114,6 +114,8 @@ function clearResults() {
     savedGrid.innerHTML = "";
     $("#saved-count").textContent = "";
     $("#saved-status").textContent = "";
+    const ss = $("#saved-storage");
+    if (ss) { ss.textContent = ""; ss.className = "status storage"; }
   }
   const selAll = $("#sel-all");
   if (selAll) selAll.checked = false;
@@ -438,17 +440,18 @@ async function loadSaved() {
   status.textContent = "Loading\u2026";
   try {
     const r = await api("/api/admin/downloads");
-    renderSaved(r.items || [], r.storage);
+    renderSaved(r.items || [], r.storage, r.health);
     status.textContent = "";
   } catch (e) {
     status.textContent = "error: " + e.message;
   }
 }
 
-function renderSaved(items, storage) {
+function renderSaved(items, storage, health) {
   const grid = $("#saved-results");
   grid.innerHTML = "";
   const count = $("#saved-count");
+  setStorageLine(health);
   if (!storage) {
     count.textContent = "";
     const d = document.createElement("div");
@@ -494,6 +497,46 @@ function renderSaved(items, storage) {
     card.appendChild(body);
     grid.appendChild(card);
   });
+}
+
+function setStorageLine(health) {
+  const el = $("#saved-storage");
+  if (!el) return;
+  if (!health) { el.textContent = ""; el.className = "status storage"; return; }
+  if (!health.enabled) {
+    el.className = "status storage warn";
+    el.textContent = "Storage: not configured \u2014 set BLOB_READ_WRITE_TOKEN to track downloads.";
+    return;
+  }
+  if (health.ok) {
+    el.className = "status storage ok";
+    el.textContent = "Storage: OK \u00b7 " + (health.detail || "read OK") + (health.url ? " \u00b7 " + health.url : "");
+  } else {
+    el.className = "status storage warn";
+    el.textContent = "Storage: problem \u2014 " + (health.detail || "unknown") +
+      ". Downloads may not be saved yet. Try \u201cTest storage\u201d.";
+  }
+}
+
+async function testStorage() {
+  if (state.role !== "admin") return;
+  const el = $("#saved-storage");
+  el.className = "status storage";
+  el.textContent = "Testing storage\u2026";
+  try {
+    const r = await api("/api/admin/storage-test", { method: "POST" });
+    const res = r.result || {};
+    if (res.ok) {
+      el.className = "status storage ok";
+      el.textContent = "Storage: OK \u00b7 " + (res.detail || "write + read OK") + (res.url ? " \u00b7 " + res.url : "");
+    } else {
+      el.className = "status storage warn";
+      el.textContent = "Storage: problem \u2014 " + (res.detail || "unknown");
+    }
+  } catch (e) {
+    el.className = "status storage warn";
+    el.textContent = "Storage test failed: " + e.message;
+  }
 }
 
 async function clearSaved() {
@@ -597,6 +640,7 @@ function wire() {
   $("#dl-direct").onclick = doDirect;
   $("#saved-refresh").onclick = loadSaved;
   $("#saved-clear").onclick = clearSaved;
+  $("#saved-ping").onclick = testStorage;
   $("#player-close").onclick = closePlayer;
   $("#player-dl").onclick = () => { if (playerItem) downloadItems([playerItem]); };
   $("#player-overlay").addEventListener("click", (e) => {
