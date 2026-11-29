@@ -1,0 +1,5 @@
+flask
+yt-dlp>=2025.1.15
+# browser TLS-fingerprint impersonation; required by some extractors
+# (impersonate=True) or video pages answer 410 Gone
+curl-cffi

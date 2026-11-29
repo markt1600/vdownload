@@ -1,0 +1,410 @@
+// vdownload front-end.
+//
+// The whole "download to a local folder" flow runs in the browser: the user
+// picks a folder on their own computer (File System Access API) and, for each
+// chosen video, the page asks the server to resolve the stream, fetches the
+// bytes through the server's media proxy (so the site's Referer is sent), and
+// writes the file into the chosen folder. Nothing is stored on the server.
+"use strict";
+
+const $ = (s) => document.querySelector(s);
+const state = {
+  token: localStorage.getItem("vd_token") || "",
+  dirHandle: null,      // FileSystemDirectoryHandle for the chosen local folder
+  config: null,
+  items: [],            // current search results
+  downloading: false,
+};
+
+// ------------------------------------------------------------------- helpers
+function authHeaders() {
+  const h = { "Accept": "application/json" };
+  if (state.token) h["Authorization"] = "Bearer " + state.token;
+  return h;
+}
+
+async function api(path, opts = {}) {
+  const o = { method: opts.method || "GET", headers: authHeaders() };
+  if (opts.body !== undefined) {
+    o.headers["Content-Type"] = "application/json";
+    o.body = JSON.stringify(opts.body);
+  }
+  const r = await fetch(path, o);
+  let data = {};
+  try { data = await r.json(); } catch (e) { /* not json */ }
+  if (r.status === 401 && !path.startsWith("/api/login")) {
+    showLogin(data.error);
+    throw new Error("unauthorized");
+  }
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+function show(el, on) { el.classList.toggle("hidden", !on); }
+
+function showLogin(err) {
+  $("#login-err").textContent = err || "";
+  show($("#login"), true);
+  show($("#app"), false);
+}
+
+function showApp() {
+  show($("#login"), false);
+  show($("#app"), true);
+}
+
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + " " + u[i];
+}
+
+// --------------------------------------------------------------------- login
+async function doLogin() {
+  $("#login-err").textContent = "";
+  try {
+    const r = await api("/api/login", { method: "POST", body: { pass: $("#pass").value } });
+    state.token = r.token || "";
+    if (state.token && state.token !== "open") localStorage.setItem("vd_token", state.token);
+    else localStorage.removeItem("vd_token");
+    await loadConfig();
+    showApp();
+  } catch (e) {
+    $("#login-err").textContent = e.message || "login failed";
+  }
+}
+
+async function loadConfig() {
+  state.config = await api("/api/config");
+  const siteSel = $("#site");
+  siteSel.innerHTML = "";
+  const all = document.createElement("option");
+  all.value = "all"; all.textContent = "All sites"; siteSel.appendChild(all);
+  for (const s of state.config.sites) {
+    const o = document.createElement("option");
+    o.value = s; o.textContent = s; siteSel.appendChild(o);
+  }
+  const sh = $("#shown"); sh.innerHTML = "";
+  for (const n of state.config.search_shown_options) {
+    const o = document.createElement("option");
+    o.value = String(n); o.textContent = "show " + n; sh.appendChild(o);
+  }
+  sh.value = String(state.config.search_shown);
+  const md = $("#mindur");
+  for (const d of state.config.min_durations) {
+    const o = document.createElement("option");
+    o.value = d; o.textContent = "min " + d; md.appendChild(o);
+  }
+}
+
+async function doLogout() {
+  try { await api("/api/logout", { method: "POST" }); } catch (e) { /* ignore */ }
+  localStorage.removeItem("vd_token");
+  state.token = "";
+  showLogin();
+}
+
+// -------------------------------------------------- folder picker (FS Access API)
+async function pickFolder() {
+  if (!window.showDirectoryPicker) {
+    alert("This browser can't pick a specific local folder.\n\nUse Chrome or Edge (on a secure https site) to choose exactly where files go. In other browsers files still download, but to the default Downloads folder.");
+    return;
+  }
+  try {
+    const handle = await window.showDirectoryPicker({ mode: "readwrite" });
+    state.dirHandle = handle;
+    $("#folder-name").textContent = handle.name;
+    $("#pick-folder").textContent = "Change download folder";
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    console.error(e);
+  }
+}
+
+async function ensureFolder() {
+  if (!state.dirHandle) { await pickFolder(); return !!state.dirHandle; }
+  if (state.dirHandle.requestPermission) {
+    try {
+      const p = await state.dirHandle.requestPermission({ mode: "readwrite" });
+      if (p !== "granted") { state.dirHandle = null; return false; }
+    } catch (e) { /* keep the handle; the write may still work */ }
+  }
+  return true;
+}
+
+async function listFolderFiles() {
+  const names = new Set();
+  if (!state.dirHandle) return names;
+  try {
+    for await (const [name, handle] of state.dirHandle.entries()) {
+      if (handle.kind === "file") names.add(name);
+    }
+  } catch (e) { console.error(e); }
+  return names;
+}
+
+// --------------------------------------------------------------------- search
+async function doSearch() {
+  const btn = $("#search-btn");
+  btn.disabled = true;
+  $("#search-status").textContent = "Searching\u2026";
+  const body = {
+    site: $("#site").value,
+    query: $("#q").value.trim(),
+    sort: $("#sort").value,
+    shown: parseInt($("#shown").value, 10) || 25,
+    min_duration: $("#mindur").value || null,
+    strict: $("#strict").checked,
+  };
+  try {
+    const r = await api("/api/search", { method: "POST", body });
+    state.items = r.items || [];
+    renderResults();
+    $("#search-status").textContent =
+      `${r.items.length} shown \u00b7 pool of ${r.pool_size} on ${r.site}`;
+  } catch (e) {
+    $("#search-status").textContent = "error: " + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function thumbUrl(item) {
+  if (!item.thumb) return "";
+  const ref = item.url || "";
+  return "/api/img?url=" + encodeURIComponent(item.thumb) +
+    (ref ? "&ref=" + encodeURIComponent(ref) : "");
+}
+
+function fmtViews(v) {
+  if (!v) return "";
+  return v >= 1e6 ? (v / 1e6).toFixed(1) + "M"
+    : v >= 1e3 ? (v / 1e3).toFixed(1) + "k"
+    : String(v);
+}
+
+function renderResults() {
+  const grid = $("#results");
+  grid.innerHTML = "";
+  $("#count").textContent = state.items.length ? state.items.length + " results" : "";
+  $("#dl-selected").disabled = !state.items.length;
+  const selAll = $("#sel-all"); selAll.checked = false;
+  state.items.forEach((it, i) => {
+    const card = document.createElement("div"); card.className = "card";
+    const thumb = document.createElement("div"); thumb.className = "thumb";
+    if (it.thumb) {
+      const img = document.createElement("img");
+      img.loading = "lazy"; img.alt = it.title || "";
+      img.src = thumbUrl(it);
+      img.onerror = () => { img.style.opacity = 0.25; };
+      thumb.appendChild(img);
+    }
+    const dur = document.createElement("span");
+    dur.className = "dur"; dur.textContent = it.duration || "";
+    thumb.appendChild(dur);
+    card.appendChild(thumb);
+
+    const body = document.createElement("div"); body.className = "cardbody";
+    const title = document.createElement("div");
+    title.className = "title"; title.textContent = it.title || "(untitled)";
+    title.title = it.url || "";
+    body.appendChild(title);
+    const meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = [it.site, fmtViews(it.views) ? fmtViews(it.views) + " views" : "", it.age]
+      .filter(Boolean).join(" \u00b7 ");
+    body.appendChild(meta);
+    const row = document.createElement("div"); row.className = "row";
+    const chk = document.createElement("input");
+    chk.type = "checkbox"; chk.className = "pick"; chk.dataset.i = String(i);
+    row.appendChild(chk);
+    const dlnow = document.createElement("button");
+    dlnow.className = "ghost small"; dlnow.textContent = "\u2193 this one";
+    dlnow.onclick = () => downloadItems([it]);
+    row.appendChild(dlnow);
+    body.appendChild(row);
+    card.appendChild(body);
+    grid.appendChild(card);
+  });
+  grid.querySelectorAll(".pick").forEach((c) => { c.onchange = updateSelCount; });
+  selAll.onchange = () => {
+    grid.querySelectorAll(".pick").forEach((c) => { c.checked = selAll.checked; });
+    updateSelCount();
+  };
+}
+
+function selectedItems() {
+  return [...document.querySelectorAll("#results .pick:checked")]
+    .map((c) => state.items[parseInt(c.dataset.i, 10)])
+    .filter(Boolean);
+}
+
+function updateSelCount() {
+  const n = selectedItems().length;
+  $("#dl-selected").disabled = n === 0;
+  $("#dl-selected").textContent =
+    n ? `Download ${n} to folder` : "Download selected to folder";
+}
+
+// ------------------------------------------------------------- download to folder
+function makeFilename(item, isHls) {
+  let base = (item.title || item.id || "video").trim();
+  base = base.replace(/[\\/:*?"<>|#]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  const id = item.id ? ` [${item.id}]` : "";
+  const ext = isHls ? ".m3u8" : ".mp4";
+  return `${base}${id}${ext}`;
+}
+
+function videoProxyUrl(streamUrl, ref) {
+  return "/api/video?u=" + encodeURIComponent(streamUrl) +
+    (ref ? "&ref=" + encodeURIComponent(ref) : "");
+}
+
+// Fetch through the media proxy, streaming the body so we can show progress.
+async function streamFetchWithProgress(url, onProgress) {
+  const resp = await fetch(url, { headers: authHeaders() });
+  if (!resp.ok) {
+    let msg = "HTTP " + resp.status;
+    try { const j = await resp.json(); if (j.error) msg = j.error; } catch (e) { /* ignore */ }
+    throw new Error(msg);
+  }
+  const total = parseInt(resp.headers.get("Content-Length") || "0", 10);
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    got += value.length;
+    if (onProgress) onProgress(got, total || 0);
+  }
+  return new Blob(chunks, { type: resp.headers.get("Content-Type") || "video/mp4" });
+}
+
+async function downloadItems(items) {
+  if (state.downloading || !items.length) return;
+  if (!(await ensureFolder())) return;
+  const skipExisting = $("#skip-existing").checked;
+  let existing = new Set();
+  if (skipExisting) existing = await listFolderFiles();
+  state.downloading = true;
+  $("#dl-list").innerHTML = "";
+  const dlStatus = $("#dl-status");
+  dlStatus.textContent = `Downloading ${items.length} video(s) into \u201c${state.dirHandle.name}\u201d\u2026`;
+
+  let done = 0, failed = 0, skipped = 0;
+  for (const it of items) {
+    const row = addDlRow(it);
+    try {
+      setRow(row, "resolving\u2026", 0);
+      const res = await api("/api/stream", { method: "POST", body: { url: it.url } });
+      if (!res.url) throw new Error(res.error || "could not resolve stream");
+      const isHls = !!res.hls;
+      const name = makeFilename(it, isHls);
+      if (skipExisting && existing.has(name)) {
+        setRow(row, "skipped (already in folder)", 100);
+        skipped++; continue;
+      }
+      setRow(row, isHls ? "downloading (HLS playlist)\u2026" : "downloading\u2026", 0);
+      const ref = it.url || "";
+      const blob = await streamFetchWithProgress(videoProxyUrl(res.url, ref),
+        (got, total) => setRowProgress(row, got, total));
+      const fh = await state.dirHandle.getFileHandle(name, { create: true });
+      const w = await fh.createWritable();
+      await w.write(blob);
+      await w.close();
+      existing.add(name);
+      setRow(row, "saved \u2713 " + fmtBytes(blob.size), 100);
+      done++;
+    } catch (e) {
+      setRow(row, "error: " + e.message, 0);
+      failed++;
+    }
+  }
+  state.downloading = false;
+  const parts = [`${done} saved`];
+  if (skipped) parts.push(`${skipped} skipped`);
+  if (failed) parts.push(`${failed} failed`);
+  dlStatus.textContent = `Finished \u2014 ${parts.join(", ")} \u2014 in \u201c${state.dirHandle.name}\u201d.`;
+}
+
+function addDlRow(it) {
+  const el = document.createElement("div"); el.className = "dlrow";
+  const t = document.createElement("div");
+  t.className = "dltitle"; t.textContent = it.title || it.page_url || it.url || "video";
+  const bar = document.createElement("div"); bar.className = "dlbar";
+  const fill = document.createElement("div"); fill.className = "dlfill";
+  bar.appendChild(fill);
+  const note = document.createElement("div"); note.className = "dlnote muted";
+  el.appendChild(t); el.appendChild(bar); el.appendChild(note);
+  $("#dl-list").appendChild(el);
+  return { el, fill, note };
+}
+
+function setRow(row, status, pct) {
+  row.note.textContent = status;
+  row.el.className = "dlrow " + status.split(" ")[0];
+  if (typeof pct === "number") row.fill.style.width = pct + "%";
+}
+
+function setRowProgress(row, got, total) {
+  const pct = total ? Math.min(100, (got / total) * 100) : 0;
+  row.fill.style.width = pct + "%";
+  row.note.textContent = total
+    ? `downloading ${fmtBytes(got)} / ${fmtBytes(total)}`
+    : `downloading ${fmtBytes(got)}`;
+}
+
+// ----------------------------------------------------------------- direct tab
+function parseDirectUrls() {
+  return $("#direct-urls").value.split(/\r?\n/)
+    .map((s) => s.trim()).filter((s) => /^https?:\/\//.test(s));
+}
+
+async function doDirect() {
+  const urls = parseDirectUrls();
+  if (!urls.length) {
+    $("#dl-status").textContent = "Paste at least one http(s) video URL (one per line).";
+    return;
+  }
+  const items = urls.map((u) => ({ url: u, title: u, id: "" }));
+  await downloadItems(items);
+}
+
+// ----------------------------------------------------------------------- tabs
+function initTabs() {
+  document.querySelectorAll(".tab").forEach((tab) => {
+    tab.onclick = () => {
+      document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
+      const which = tab.dataset.tab;
+      show($("#tab-search"), which === "search");
+      show($("#tab-direct"), which === "direct");
+    };
+  });
+}
+
+// ----------------------------------------------------------------------- boot
+function wire() {
+  $("#login-btn").onclick = doLogin;
+  $("#pass").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+  $("#logout-btn").onclick = doLogout;
+  $("#pick-folder").onclick = pickFolder;
+  $("#search-btn").onclick = doSearch;
+  $("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+  $("#dl-selected").onclick = () => downloadItems(selectedItems());
+  $("#dl-direct").onclick = doDirect;
+  initTabs();
+}
+
+async function boot() {
+  if (state.token) {
+    try { await loadConfig(); showApp(); return; } catch (e) { /* fall to login */ }
+  }
+  showLogin();
+}
+
+wire();
+boot();
+

@@ -1,0 +1,97 @@
+:root {
+  --bg: #f5f6f8; --card: #ffffff; --ink: #1c2028; --muted: #6b7280;
+  --line: #e3e6ea; --accent: #2563eb; --accent-ink: #fff;
+  --err: #b42318; --ok: #15803d;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg); color: var(--ink);
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.err { color: var(--err); min-height: 1.2em; font-size: 13px; }
+.spacer { flex: 1; }
+button {
+  font: inherit; cursor: pointer; border: 1px solid var(--line);
+  background: var(--card); color: var(--ink); padding: 7px 12px; border-radius: 8px;
+}
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.ghost { background: transparent; }
+button.small { padding: 4px 8px; font-size: 12px; }
+input, select, textarea {
+  font: inherit; padding: 7px 9px; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; color: var(--ink);
+}
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+textarea { width: 100%; resize: vertical; }
+.chk { display: inline-flex; gap: 6px; align-items: center; user-select: none; white-space: nowrap; }
+
+/* login */
+.login { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.login-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  padding: 28px 26px; width: 100%; max-width: 360px; box-shadow: 0 10px 30px rgba(0,0,0,.06);
+}
+.login-card h1 { margin: 0 0 4px; font-size: 24px; }
+.login-card .muted { font-size: 13px; margin: 0 0 14px; }
+.login-card input { width: 100%; margin-bottom: 12px; }
+.login-card button {
+  width: 100%; background: var(--accent); color: var(--accent-ink); border-color: var(--accent);
+}
+
+/* app layout */
+.app { min-height: 100vh; display: flex; flex-direction: column; }
+.topbar {
+  display: flex; gap: 12px; align-items: center; padding: 12px 18px;
+  background: var(--card); border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; z-index: 5; flex-wrap: wrap;
+}
+.brand { font-weight: 700; font-size: 16px; }
+.folderbox { display: flex; align-items: center; gap: 8px; }
+#folder-name { font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tabs { display: flex; gap: 4px; padding: 12px 18px 0; }
+.tab {
+  border: 1px solid var(--line); border-bottom: none; background: var(--card);
+  border-radius: 8px 8px 0 0; padding: 7px 14px;
+}
+.tab.active { background: var(--bg); font-weight: 600; }
+main { padding: 14px 18px 60px; flex: 1; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+.controls input[type=text] { flex: 1; min-width: 180px; }
+.status { color: var(--muted); margin: 6px 0; min-height: 1.2em; }
+.results-head { display: flex; align-items: center; gap: 12px; margin: 14px 0 10px; flex-wrap: wrap; }
+
+/* results grid */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+  overflow: hidden; display: flex; flex-direction: column;
+}
+.thumb { position: relative; aspect-ratio: 16 / 9; background: #dfe3e8; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.dur {
+  position: absolute; right: 6px; bottom: 6px; background: rgba(0,0,0,.75);
+  color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 4px;
+}
+.cardbody { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.title { font-size: 13px; line-height: 1.3; max-height: 3.4em; overflow: hidden; }
+.meta { font-size: 11px; color: var(--muted); }
+.row { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+.row .pick { width: 16px; height: 16px; }
+
+/* download list */
+#dl-list { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.dlrow { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.dltitle {
+  font-size: 13px; margin-bottom: 6px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.dlbar { height: 8px; background: #e9edf2; border-radius: 5px; overflow: hidden; }
+.dlfill { height: 100%; width: 0; background: var(--accent); transition: width .12s linear; }
+.dlnote { font-size: 11px; margin-top: 4px; }
+.dlrow.error .dlfill { background: var(--err); }
+.dlrow.done .dlfill, .dlrow.saved .dlfill { background: var(--ok); }
+.dlrow.skipped .dlfill { background: var(--muted); }

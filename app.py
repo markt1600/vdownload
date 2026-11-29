@@ -1,0 +1,241 @@
+"""vdownload — pdownload reimagined as a Vercel web app.
+
+A thin Flask server: it serves the front-end and a small JSON API. The site
+search and stream resolution reuse download.py; media is proxied through the
+server so the browser always sends the video's own Referer. The *browser* then
+writes each downloaded file into a local folder the user picked (File System
+Access API) — so downloads land on the user's own computer, not on a server.
+
+Deploy: Vercel auto-detects Flask (requirements.txt) and runs this app as
+Vercel Functions. Set the VD_PASS environment variable to a shared access code.
+Leave it empty to run open (anyone with the URL).
+"""
+import os
+import hmac
+import hashlib
+import urllib.parse
+import urllib.request
+import urllib.error
+
+from flask import (Flask, request, jsonify, send_from_directory,
+                   Response, make_response)
+
+import download as dl
+from streamlib import resolve_stream
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+SEARCH_POOL = 120          # results fetched per site before ranking (same as CLI)
+SEARCH_SHOWN = 25          # the UI shows the top N by view count
+TOKEN_SALT = b"vdownload-token-v1"
+
+app = Flask(__name__, static_folder=None)
+application = app          # WSGI entrypoint alias
+
+# ---------------------------------------------------------------- access code
+# The shared access code (the "login"). When set, the API requires a matching
+# token. When empty (local dev / open deploy), the site is open to anyone with
+# the URL.
+PASS = os.environ.get("VD_PASS", "").strip()
+
+
+def _expected_token() -> str:
+    if not PASS:
+        return ""
+    return hmac.new(PASS.encode("utf-8"), TOKEN_SALT, hashlib.sha256).hexdigest()
+
+
+def _provided_token() -> str:
+    h = request.headers.get("Authorization", "")
+    if h.startswith("Bearer "):
+        return h[7:].strip()
+    return request.cookies.get("vd_token") or ""
+
+
+def _authed() -> bool:
+    if not PASS:
+        return True
+    exp = _expected_token()
+    return bool(exp) and hmac.compare_digest(_provided_token(), exp)
+
+
+@app.before_request
+def _gate():
+    p = request.path
+    # public: the front-end assets and the login endpoint
+    if p in ("/", "/app.js", "/styles.css") or p.startswith(("/favicon", "/api/login")):
+        return None
+    if p.startswith("/api/"):
+        if not _authed():
+            return jsonify(ok=False, error="not logged in"), 401
+    return None
+
+
+# ------------------------------------------------------------------- front-end
+@app.route("/")
+def index():
+    return send_from_directory(WEB_DIR, "index.html")
+
+
+@app.route("/app.js")
+def app_js():
+    return send_from_directory(WEB_DIR, "app.js", mimetype="text/javascript")
+
+
+@app.route("/styles.css")
+def styles():
+    return send_from_directory(WEB_DIR, "styles.css", mimetype="text/css")
+
+
+# ------------------------------------------------------------------------ auth
+@app.route("/api/login", methods=["POST"])
+def login():
+    data = request.get_json(silent=True) or {}
+    pw = (data.get("pass") or "").strip()
+    if PASS:
+        ok = hmac.compare_digest(pw, PASS)
+    else:
+        ok = True  # dev mode: any access code is accepted
+    if not ok:
+        return jsonify(ok=False, error="wrong access code"), 401
+    tok = _expected_token() or "open"
+    resp = make_response(jsonify(ok=True, token=tok))
+    resp.set_cookie("vd_token", tok, httponly=True, samesite="Lax",
+                    max_age=60 * 60 * 24 * 30, secure=request.is_secure)
+    return resp
+
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    resp = make_response(jsonify(ok=True))
+    resp.delete_cookie("vd_token")
+    return resp
+
+
+# ---------------------------------------------------------------------- config
+@app.route("/api/config")
+def config():
+    return jsonify(ok=True,
+                   sites=list(dl.SITES),
+                   min_durations=list(dl.DURF_VALUES),
+                   search_shown=SEARCH_SHOWN,
+                   search_shown_options=[25, 50, 75, 100],
+                   search_sorts=["views", "match"],
+                   login_required=bool(PASS))
+
+
+# ---------------------------------------------------------------------- search
+@app.route("/api/search", methods=["POST"])
+def search():
+    req = request.get_json(silent=True) or {}
+    site = (req.get("site") or "xvideos").strip()
+    query = (req.get("query") or "").strip()
+    all_sites = (site == "all")
+    if not all_sites and site not in dl.SITES:
+        return jsonify(ok=False, error=f"unknown site: {site}"), 400
+    if not query:
+        return jsonify(ok=False, error="empty query"), 400
+    sort = (req.get("sort") or "views").strip()
+    if sort not in ("views", "match"):
+        return jsonify(ok=False, error=f"bad sort: {sort}"), 400
+    try:
+        shown = int(req.get("shown") or SEARCH_SHOWN)
+    except (TypeError, ValueError):
+        shown = SEARCH_SHOWN
+    shown = max(1, min(shown, 100))
+    min_dur = req.get("min_duration") or None
+    if min_dur and min_dur not in dl.DURF_VALUES:
+        return jsonify(ok=False, error=f"bad min_duration: {min_dur}"), 400
+    relevance = (sort == "match")
+    strict = bool(req.get("strict"))
+    try:
+        if all_sites:
+            pool = dl.fetch_all_pools(query, SEARCH_POOL, min_dur, relevance=relevance)
+        else:
+            pool = dl.fetch_search_pool(query, SEARCH_POOL, min_dur, site,
+                                        relevance=relevance)
+    except Exception as e:
+        return jsonify(ok=False, error=f"search failed: {type(e).__name__}: {e}"), 500
+    # same client-side duration floor the CLI applies (before ranking)
+    threshold = dl.min_duration_seconds(min_dur) if min_dur else 0
+    if threshold:
+        pool = [r for r in pool
+                if (r.get("duration_s") or dl.duration_seconds(r.get("duration", "")))
+                >= threshold]
+    if strict:
+        pool = dl.filter_strict(pool, query)
+    pool = dl.rank_results(pool, query, sort)
+    top = pool[:shown]
+    return jsonify(ok=True, items=top, pool_size=len(pool),
+                   site="all" if all_sites else site, query=query,
+                   sort=sort, shown=shown, strict=strict)
+
+
+# ---------------------------------------------------------------------- stream
+@app.route("/api/stream", methods=["POST"])
+def stream():
+    req = request.get_json(silent=True) or {}
+    url = (req.get("url") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return jsonify(ok=False, error="bad url"), 400
+    res = resolve_stream(url)
+    res["ok"] = "error" not in res
+    return jsonify(res)
+
+
+# ----------------------------------------------------------------- media proxy
+def _proxy(url: str, referer: str, timeout: int, cap: int = 0):
+    """Fetch `url` from the CDN with the site's Referer (some CDNs require it)
+    and forward the bytes, honouring Range for seeking. `cap` optionally limits
+    how many bytes to read (used for thumbnails)."""
+    headers = {"User-Agent": dl.UA, "Accept": "*/*",
+               "Accept-Language": "en-US,en;q=0.9"}
+    if referer:
+        rp = urllib.parse.urlparse(referer)
+        headers["Referer"] = referer
+        headers["Origin"] = f"{rp.scheme}://{rp.netloc}"
+    rng = request.headers.get("Range")
+    if rng:
+        headers["Range"] = rng
+    reqobj = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        up = urllib.request.urlopen(reqobj, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        code = e.code if 400 <= e.code < 500 else 502
+        return jsonify(ok=False, error=f"upstream returned {e.code}"), code
+    except Exception as e:
+        return jsonify(ok=False, error=f"upstream fetch failed: {type(e).__name__}"), 502
+    with up:
+        data = up.read() if not cap else up.read(cap)
+        ctype = up.headers.get("Content-Type") or "application/octet-stream"
+        status = up.status
+        content_range = up.headers.get("Content-Range")
+    resp = Response(data, status=status, mimetype=ctype)
+    resp.headers["Accept-Ranges"] = "bytes"
+    if content_range:
+        resp.headers["Content-Range"] = content_range
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+
+@app.route("/api/video")
+def video():
+    u = (request.args.get("u") or "").strip()
+    ref = (request.args.get("ref") or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return jsonify(ok=False, error="bad url"), 400
+    return _proxy(u, ref, timeout=120)
+
+
+@app.route("/api/img")
+def img():
+    u = (request.args.get("url") or "").strip()
+    ref = (request.args.get("ref") or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return jsonify(ok=False, error="bad url"), 400
+    return _proxy(u, ref, timeout=30, cap=6 * 1024 * 1024)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8378"))
+    app.run(host="127.0.0.1", port=port, use_reloader=False)
+
