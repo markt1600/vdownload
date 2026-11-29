@@ -204,6 +204,7 @@ function renderResults() {
   grid.innerHTML = "";
   $("#count").textContent = state.items.length ? state.items.length + " results" : "";
   $("#dl-selected").disabled = !state.items.length;
+  $("#dl-selected").classList.remove("ready");
   const selAll = $("#sel-all"); selAll.checked = false;
   state.items.forEach((it, i) => {
     const card = document.createElement("div"); card.className = "card";
@@ -256,8 +257,10 @@ function selectedItems() {
 
 function updateSelCount() {
   const n = selectedItems().length;
-  $("#dl-selected").disabled = n === 0;
-  $("#dl-selected").textContent =
+  const btn = $("#dl-selected");
+  btn.disabled = n === 0;
+  btn.classList.toggle("ready", n > 0);
+  btn.textContent =
     n ? `Download ${n} to folder` : "Download selected to folder";
 }
 

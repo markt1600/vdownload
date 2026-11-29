@@ -63,6 +63,8 @@ main { padding: 14px 18px 60px; flex: 1; }
 .controls input[type=text] { flex: 1; min-width: 180px; }
 .status { color: var(--muted); margin: 6px 0; min-height: 1.2em; }
 .results-head { display: flex; align-items: center; gap: 12px; margin: 14px 0 10px; flex-wrap: wrap; }
+#dl-selected.ready { background: var(--ok); border-color: var(--ok); color: #fff; }
+#dl-selected.ready:hover { border-color: var(--ok); }
 
 /* results grid */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
