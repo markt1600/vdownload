@@ -29,6 +29,32 @@ sending the site's `Referer` so CDNs that block other origins still work.
 - **Nothing is stored on the server.** The server only resolves URLs and passes
   media through; the files land on your machine.
 
+## Environment variables
+
+- `VD_PASS` (optional) — the normal access code. Users sign in with this to
+  search and download. Leave it empty (and `ADMIN_PW` empty) to skip the login
+  screen entirely.
+- `ADMIN_PW` (optional) — the admin access code. Signing in with it opens the
+  **Saved downloads** manager (below).
+- `BLOB_READ_WRITE_TOKEN` (optional) — a Vercel Blob read/write token that
+  powers the Saved-downloads log. Without it everything still works; the admin
+  view just shows "no storage configured".
+
+## Saved downloads (admin)
+
+Every video you download is recorded (its page URL + thumbnail + site + time).
+Sign in with `ADMIN_PW` and a **Saved downloads** tab appears, listing what you've
+downloaded as a thumbnail grid with a **download** button on each card, plus
+**Refresh** and **Clear list**. Use it to re-download a video later instead of
+searching for it again.
+
+- Normal users (`VD_PASS`) don't see the tab; only admins do.
+- The log lives in a Vercel Blob store as a single JSON document
+  (`downloads.json`) — no database needed. Re-downloading the same URL updates
+  the entry instead of duplicating it.
+- Setup: in the Vercel dashboard, add a Blob store to the project, copy its
+  read/write token, and set `BLOB_READ_WRITE_TOKEN`. That's it.
+
 ## Deploying to Vercel
 
 **Option A — Git (recommended).** Connect this repo in the Vercel dashboard:
@@ -74,6 +100,7 @@ Then open <http://127.0.0.1:8378>. (Use a Chrome/Edge tab for the
 | `app.py` | Flask app: front-end + `/api/config`, `/api/login`, `/api/search`, `/api/stream`, `/api/download`, `/api/video`, `/api/img` |
 | `download.py` | Copied from `pdownload` — site search parsers + custom yt-dlp extractors |
 | `streamlib.py` | `resolve_stream()` + `download_video()` + LRU cache (ported from `pdownload/gui.py`) |
+| `store.py` | Saved-downloads log via the Vercel Blob REST API (no extra dependency) |
 | `web/` | Front-end: `index.html`, `app.js`, `styles.css` |
 | `requirements.txt` | `flask`, `yt-dlp`, `curl-cffi` |
 | `vercel.json` | Function config (`maxDuration`, `memory`) |

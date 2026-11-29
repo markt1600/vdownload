@@ -12,6 +12,7 @@ const state = {
   token: localStorage.getItem("vd_token") || "",
   dirHandle: null,      // FileSystemDirectoryHandle for the chosen local folder
   config: null,
+  role: "",             // "user" | "admin" (from /api/config)
   items: [],            // current search results
   downloading: false,
 };
@@ -51,6 +52,7 @@ function showLogin(err) {
 function showApp() {
   show($("#login"), false);
   show($("#app"), true);
+  applyRole();
 }
 
 function fmtBytes(n) {
@@ -78,6 +80,7 @@ async function doLogin() {
 
 async function loadConfig() {
   state.config = await api("/api/config");
+  state.role = state.config.role || "";
   const siteSel = $("#site");
   siteSel.innerHTML = "";
   const all = document.createElement("option");
@@ -106,6 +109,12 @@ function clearResults() {
   $("#search-status").textContent = "";
   $("#dl-list").innerHTML = "";
   $("#dl-status").textContent = "";
+  const savedGrid = $("#saved-results");
+  if (savedGrid) {
+    savedGrid.innerHTML = "";
+    $("#saved-count").textContent = "";
+    $("#saved-status").textContent = "";
+  }
   const selAll = $("#sel-all");
   if (selAll) selAll.checked = false;
   const dlSel = $("#dl-selected");
@@ -324,7 +333,11 @@ async function downloadItems(items) {
       setRow(row, "downloading\u2026", 0);
       const url = "/api/download?u=" + encodeURIComponent(it.url) +
         "&ref=" + encodeURIComponent(it.url) +
-        "&name=" + encodeURIComponent(base);
+        "&name=" + encodeURIComponent(base) +
+        "&title=" + encodeURIComponent(it.title || "") +
+        "&site=" + encodeURIComponent(it.site || "") +
+        "&thumb=" + encodeURIComponent(it.thumb || "") +
+        "&id=" + encodeURIComponent(it.id || "");
       const { fname, size } = await downloadToFile(state.dirHandle, predName, url,
         (got, total) => setRowProgress(row, got, total));
       existing.add(fname);
@@ -386,15 +399,112 @@ async function doDirect() {
 }
 
 // ----------------------------------------------------------------------- tabs
+function activateTab(which) {
+  document.querySelectorAll(".tab").forEach((t) =>
+    t.classList.toggle("active", t.dataset.tab === which));
+  show($("#tab-search"), which === "search");
+  show($("#tab-direct"), which === "direct");
+  show($("#tab-saved"), which === "saved");
+  if (which === "saved") loadSaved();
+}
+
 function initTabs() {
   document.querySelectorAll(".tab").forEach((tab) => {
-    tab.onclick = () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
-      const which = tab.dataset.tab;
-      show($("#tab-search"), which === "search");
-      show($("#tab-direct"), which === "direct");
-    };
+    tab.onclick = () => activateTab(tab.dataset.tab);
   });
+}
+
+// --------------------------------------------------------- admin: saved list
+function applyRole() {
+  const isAdmin = state.role === "admin";
+  const savedTab = document.querySelector('.tab[data-tab="saved"]');
+  if (savedTab) savedTab.classList.toggle("hidden", !isAdmin);
+  activateTab(isAdmin ? "saved" : "search");
+}
+
+function fmtDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleDateString() + " " +
+    d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+async function loadSaved() {
+  if (state.role !== "admin") return;
+  const status = $("#saved-status");
+  status.textContent = "Loading\u2026";
+  try {
+    const r = await api("/api/admin/downloads");
+    renderSaved(r.items || [], r.storage);
+    status.textContent = "";
+  } catch (e) {
+    status.textContent = "error: " + e.message;
+  }
+}
+
+function renderSaved(items, storage) {
+  const grid = $("#saved-results");
+  grid.innerHTML = "";
+  const count = $("#saved-count");
+  if (!storage) {
+    count.textContent = "";
+    const d = document.createElement("div");
+    d.className = "muted";
+    d.textContent = "No storage configured yet. Set BLOB_READ_WRITE_TOKEN to enable the saved-downloads list.";
+    grid.appendChild(d);
+    return;
+  }
+  count.textContent = items.length ? items.length + " saved" : "";
+  if (!items.length) {
+    const d = document.createElement("div");
+    d.className = "muted";
+    d.textContent = "Nothing saved yet. Videos you download will appear here.";
+    grid.appendChild(d);
+    return;
+  }
+  items.forEach((it) => {
+    const card = document.createElement("div"); card.className = "card";
+    const thumb = document.createElement("div"); thumb.className = "thumb";
+    if (it.thumb) {
+      const img = document.createElement("img");
+      img.loading = "lazy"; img.alt = it.title || "";
+      img.src = thumbUrl(it);
+      img.onerror = () => { img.style.opacity = 0.25; };
+      thumb.appendChild(img);
+    }
+    card.appendChild(thumb);
+    const body = document.createElement("div"); body.className = "cardbody";
+    const title = document.createElement("div");
+    title.className = "title"; title.textContent = it.title || it.url || "(untitled)";
+    title.title = it.url || "";
+    body.appendChild(title);
+    const meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = [it.site, fmtDate(it.added_at)].filter(Boolean).join(" \u00b7 ");
+    body.appendChild(meta);
+    const row = document.createElement("div"); row.className = "row";
+    const dlnow = document.createElement("button");
+    dlnow.className = "ghost small"; dlnow.textContent = "\u2193 download";
+    dlnow.onclick = () => downloadItems([it]);
+    row.appendChild(dlnow);
+    body.appendChild(row);
+    card.appendChild(body);
+    grid.appendChild(card);
+  });
+}
+
+async function clearSaved() {
+  if (state.role !== "admin") return;
+  if (!confirm("Clear the entire saved-downloads list?")) return;
+  const status = $("#saved-status");
+  status.textContent = "Clearing\u2026";
+  try {
+    await api("/api/admin/clear", { method: "POST" });
+    status.textContent = "";
+    await loadSaved();
+  } catch (e) {
+    status.textContent = "error: " + e.message;
+  }
 }
 
 // ----------------------------------------------------------------------- boot
@@ -407,6 +517,8 @@ function wire() {
   $("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
   $("#dl-selected").onclick = () => downloadItems(selectedItems());
   $("#dl-direct").onclick = doDirect;
+  $("#saved-refresh").onclick = loadSaved;
+  $("#saved-clear").onclick = clearSaved;
   initTabs();
 }
 

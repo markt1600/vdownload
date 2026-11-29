@@ -36,6 +36,7 @@
     <nav class="tabs">
       <button class="tab active" data-tab="search">Search</button>
       <button class="tab" data-tab="direct">Direct URL</button>
+      <button class="tab hidden" data-tab="saved">Saved downloads</button>
     </nav>
 
     <main>
@@ -72,6 +73,17 @@
         <div class="results-head">
           <button id="dl-direct">Download to folder</button>
         </div>
+      </section>
+
+      <section id="tab-saved" class="tabpane hidden">
+        <div class="results-head">
+          <span id="saved-count" class="muted"></span>
+          <div class="spacer"></div>
+          <button id="saved-refresh" class="ghost">Refresh</button>
+          <button id="saved-clear" class="ghost">Clear list</button>
+        </div>
+        <div id="saved-status" class="status"></div>
+        <div id="saved-results" class="grid"></div>
       </section>
 
       <section id="dl-status" class="status"></section>

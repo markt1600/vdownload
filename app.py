@@ -25,6 +25,7 @@ from flask import (Flask, request, jsonify, send_from_directory,
 
 import download as dl
 from streamlib import resolve_stream, download_video
+import store
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 SEARCH_POOL = 120          # results fetched per site before ranking (same as CLI)
@@ -34,17 +35,17 @@ TOKEN_SALT = b"vdownload-token-v1"
 app = Flask(__name__, static_folder=None)
 application = app          # WSGI entrypoint alias
 
-# ---------------------------------------------------------------- access code
-# The shared access code (the "login"). When set, the API requires a matching
-# token. When empty (local dev / open deploy), the site is open to anyone with
-# the URL.
+# ---------------------------------------------------------------- access codes
+# Two optional access codes. Signing in with VD_PASS gives a normal "user"
+# session (search + download); signing in with ADMIN_PW gives an "admin"
+# session (everything a user can do, plus the Saved-downloads manager). Either
+# can be left empty; if both are empty the site is open to anyone as a user.
 PASS = os.environ.get("VD_PASS", "").strip()
+ADMIN_PW = os.environ.get("ADMIN_PW", "").strip()
 
 
-def _expected_token() -> str:
-    if not PASS:
-        return ""
-    return hmac.new(PASS.encode("utf-8"), TOKEN_SALT, hashlib.sha256).hexdigest()
+def _htok(pw: str) -> str:
+    return hmac.new(pw.encode("utf-8"), TOKEN_SALT, hashlib.sha256).hexdigest()
 
 
 def _provided_token() -> str:
@@ -54,11 +55,21 @@ def _provided_token() -> str:
     return request.cookies.get("vd_token") or ""
 
 
-def _authed() -> bool:
-    if not PASS:
-        return True
-    exp = _expected_token()
-    return bool(exp) and hmac.compare_digest(_provided_token(), exp)
+def _role_for_token(tok: str):
+    """'admin' / 'user' / None for a given token (constant-time compares)."""
+    if not tok:
+        return None
+    if ADMIN_PW and hmac.compare_digest(tok, _htok(ADMIN_PW)):
+        return "admin"
+    if PASS and hmac.compare_digest(tok, _htok(PASS)):
+        return "user"
+    return None
+
+
+def _current_role():
+    if not PASS and not ADMIN_PW:
+        return "user"  # open mode
+    return _role_for_token(_provided_token())
 
 
 @app.before_request
@@ -68,8 +79,11 @@ def _gate():
     if p in ("/", "/app.js", "/styles.css") or p.startswith(("/favicon", "/api/login")):
         return None
     if p.startswith("/api/"):
-        if not _authed():
+        role = _current_role()
+        if role is None:
             return jsonify(ok=False, error="not logged in"), 401
+        if p.startswith("/api/admin/") and role != "admin":
+            return jsonify(ok=False, error="admin access only"), 403
     return None
 
 
@@ -94,14 +108,15 @@ def styles():
 def login():
     data = request.get_json(silent=True) or {}
     pw = (data.get("pass") or "").strip()
-    if PASS:
-        ok = hmac.compare_digest(pw, PASS)
+    if ADMIN_PW and hmac.compare_digest(pw, ADMIN_PW):
+        role, tok = "admin", _htok(ADMIN_PW)
+    elif PASS and hmac.compare_digest(pw, PASS):
+        role, tok = "user", _htok(PASS)
+    elif not PASS and not ADMIN_PW:
+        role, tok = "user", "open"
     else:
-        ok = True  # dev mode: any access code is accepted
-    if not ok:
         return jsonify(ok=False, error="wrong access code"), 401
-    tok = _expected_token() or "open"
-    resp = make_response(jsonify(ok=True, token=tok))
+    resp = make_response(jsonify(ok=True, token=tok, role=role))
     resp.set_cookie("vd_token", tok, httponly=True, samesite="Lax",
                     max_age=60 * 60 * 24 * 30, secure=request.is_secure)
     return resp
@@ -123,7 +138,9 @@ def config():
                    search_shown=SEARCH_SHOWN,
                    search_shown_options=[25, 50, 75, 100],
                    search_sorts=["views", "match"],
-                   login_required=bool(PASS))
+                   login_required=bool(PASS),
+                   role=_current_role(),
+                   storage=store.enabled())
 
 
 # ---------------------------------------------------------------------- search
@@ -257,6 +274,12 @@ def download():
     except Exception as e:
         shutil.rmtree(tmpdir, ignore_errors=True)
         return jsonify(ok=False, error=f"download failed: {type(e).__name__}: {e}"), 502
+    # record this download in the admin log (best-effort; no-op if no blob store)
+    store.log_download(u,
+                       title=(request.args.get("title") or "").strip(),
+                       thumb=(request.args.get("thumb") or "").strip(),
+                       site=(request.args.get("site") or "").strip(),
+                       vid_id=(request.args.get("id") or "").strip())
     size = os.path.getsize(filepath)
     fname = f"{base}.{ext}"
 
@@ -280,6 +303,25 @@ def download():
     resp.headers["Accept-Ranges"] = "bytes"
     resp.headers["Cache-Control"] = "private, max-age=0"
     return resp
+
+
+# ------------------------------------------------------------- admin (saved)
+# These are gated to the "admin" role by _gate(). The log lives in Vercel Blob
+# (see store.py); with no store configured the list is empty and clear reports
+# that storage isn't set up.
+@app.route("/api/admin/downloads")
+def admin_downloads():
+    return jsonify(ok=True, storage=store.enabled(),
+                   items=store.list_downloads())
+
+
+@app.route("/api/admin/clear", methods=["POST"])
+def admin_clear():
+    if not store.enabled():
+        return jsonify(ok=False,
+                       error="no storage configured (set BLOB_READ_WRITE_TOKEN)"), 503
+    store.clear_downloads()
+    return jsonify(ok=True, cleared=True)
 
 
 if __name__ == "__main__":
