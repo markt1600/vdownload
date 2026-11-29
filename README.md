@@ -7,10 +7,10 @@ and the videos download straight into that folder** — no local install, no
 `ffmpeg`, no `C:\pdownload`.
 
 The search and stream-resolution engines are the same ones from `pdownload`
-(see `download.py`). The only server-side job is to resolve each video to a
-playable URL and to proxy the bytes (so the site's `Referer` is sent and some
-CDNs that block other origins still work). **The actual file writing happens in
-your browser**, into the folder you chose.
+(see `download.py`). The server's job is to fetch each video's actual media with
+`yt-dlp` (a progressive MP4, or every HLS segment concatenated into one file),
+sending the site's `Referer` so CDNs that block other origins still work.
+**The file is then written in your browser**, into the folder you chose.
 
 ## How it works
 
@@ -24,8 +24,8 @@ your browser**, into the folder you chose.
   Firefox/Safari the files still download, but to the default Downloads folder.)*
 - **Search or paste URLs.** Search a site (or all of them), tick the videos you
   want, and click **“Download … to folder”** — or use the **Direct URL** tab to
-  paste video page URLs. Each video is resolved, streamed through the proxy, and
-  written into your chosen folder with a `Title [id].mp4` name.
+  paste video page URLs. Each video is downloaded by the server as a real, playable file and
+  written into your chosen folder as `Title [id].mp4` (`.ts` for a few MPEG-TS HLS sources).
 - **Nothing is stored on the server.** The server only resolves URLs and passes
   media through; the files land on your machine.
 
@@ -50,7 +50,7 @@ vercel env add VD_PASS     # add your access code
 vercel --prod
 ```
 
-> For large files, the media proxy uses the function’s `maxDuration` (set to
+> For large files, the server-side download uses the function’s `maxDuration` (set to
 > 300 s in `vercel.json`). On a plan without Fluid Compute the ceiling is lower,
 > so very large videos may need a longer-duration plan.
 
@@ -71,9 +71,9 @@ Then open <http://127.0.0.1:8378>. (Use a Chrome/Edge tab for the
 
 | File | Purpose |
 |------|---------|
-| `app.py` | Flask app: front-end + `/api/config`, `/api/login`, `/api/search`, `/api/stream`, `/api/video`, `/api/img` |
+| `app.py` | Flask app: front-end + `/api/config`, `/api/login`, `/api/search`, `/api/stream`, `/api/download`, `/api/video`, `/api/img` |
 | `download.py` | Copied from `pdownload` — site search parsers + custom yt-dlp extractors |
-| `streamlib.py` | `resolve_stream()` + LRU cache (ported from `pdownload/gui.py`) |
+| `streamlib.py` | `resolve_stream()` + `download_video()` + LRU cache (ported from `pdownload/gui.py`) |
 | `web/` | Front-end: `index.html`, `app.js`, `styles.css` |
 | `requirements.txt` | `flask`, `yt-dlp`, `curl-cffi` |
 | `vercel.json` | Function config (`maxDuration`, `memory`) |
@@ -83,8 +83,11 @@ Then open <http://127.0.0.1:8378>. (Use a Chrome/Edge tab for the
 - **Login** is a single shared access code (`VD_PASS`), not per-user accounts.
 - The browser **re-asks for the folder after a page reload** (folder handles
   don’t survive a reload); just click “Choose download folder…” again.
-- **Progressive MP4** streams (the common case on these sites) download as a
-  single `.mp4`. HLS streams save the `.m3u8` playlist (the browser can’t
-  re-mux to MP4 without ffmpeg, which the local `pdownload` CLI still does).
-- The server resolves + proxies but does **not** verify/remux; that stays a
-  feature of the local `pdownload` CLI.
+- Both **progressive MP4** and **HLS** videos download as one real, playable
+  file: the server uses `yt-dlp` to fetch a progressive MP4 directly, or to pull
+  every HLS segment and concatenate it. Most are `.mp4`; a few MPEG-TS HLS
+  sources produce `.ts`. ffmpeg is used only if present (to merge/remux DASH);
+  otherwise the best single-file format is chosen, so no ffmpeg is required to
+  deploy.
+- The server does the downloading and concatenation but does **not** verify the
+  result; that stays a feature of the local `pdownload` CLI.

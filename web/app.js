@@ -248,21 +248,18 @@ function updateSelCount() {
 }
 
 // ------------------------------------------------------------- download to folder
-function makeFilename(item, isHls) {
+// Base filename (no extension); the server appends the real one (.mp4/.ts/...)
+// and returns it via the X-File-Name header.
+function makeBaseName(item) {
   let base = (item.title || item.id || "video").trim();
   base = base.replace(/[\\/:*?"<>|#]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
-  const id = item.id ? ` [${item.id}]` : "";
-  const ext = isHls ? ".m3u8" : ".mp4";
-  return `${base}${id}${ext}`;
+  return item.id ? base + " [" + item.id + "]" : base;
 }
 
-function videoProxyUrl(streamUrl, ref) {
-  return "/api/video?u=" + encodeURIComponent(streamUrl) +
-    (ref ? "&ref=" + encodeURIComponent(ref) : "");
-}
-
-// Fetch through the media proxy, streaming the body so we can show progress.
-async function streamFetchWithProgress(url, onProgress) {
+// Fetch a full video through the server's real-download endpoint and stream the
+// bytes straight into a file in the chosen folder (no big in-memory Blob).
+// Returns { fname, size }.
+async function downloadToFile(dirHandle, fallbackName, url, onProgress) {
   const resp = await fetch(url, { headers: authHeaders() });
   if (!resp.ok) {
     let msg = "HTTP " + resp.status;
@@ -270,17 +267,20 @@ async function streamFetchWithProgress(url, onProgress) {
     throw new Error(msg);
   }
   const total = parseInt(resp.headers.get("Content-Length") || "0", 10);
+  const fname = resp.headers.get("X-File-Name") || fallbackName;
+  const fh = await dirHandle.getFileHandle(fname, { create: true });
+  const w = await fh.createWritable();
   const reader = resp.body.getReader();
-  const chunks = [];
   let got = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    chunks.push(value);
+    await w.write(value);
     got += value.length;
     if (onProgress) onProgress(got, total || 0);
   }
-  return new Blob(chunks, { type: resp.headers.get("Content-Type") || "video/mp4" });
+  await w.close();
+  return { fname, size: got };
 }
 
 async function downloadItems(items) {
@@ -297,26 +297,21 @@ async function downloadItems(items) {
   let done = 0, failed = 0, skipped = 0;
   for (const it of items) {
     const row = addDlRow(it);
+    const base = makeBaseName(it);
+    const predName = base + ".mp4";   // best-effort name for the skip-existing check
     try {
-      setRow(row, "resolving\u2026", 0);
-      const res = await api("/api/stream", { method: "POST", body: { url: it.url } });
-      if (!res.url) throw new Error(res.error || "could not resolve stream");
-      const isHls = !!res.hls;
-      const name = makeFilename(it, isHls);
-      if (skipExisting && existing.has(name)) {
+      if (skipExisting && existing.has(predName)) {
         setRow(row, "skipped (already in folder)", 100);
         skipped++; continue;
       }
-      setRow(row, isHls ? "downloading (HLS playlist)\u2026" : "downloading\u2026", 0);
-      const ref = it.url || "";
-      const blob = await streamFetchWithProgress(videoProxyUrl(res.url, ref),
+      setRow(row, "downloading\u2026", 0);
+      const url = "/api/download?u=" + encodeURIComponent(it.url) +
+        "&ref=" + encodeURIComponent(it.url) +
+        "&name=" + encodeURIComponent(base);
+      const { fname, size } = await downloadToFile(state.dirHandle, predName, url,
         (got, total) => setRowProgress(row, got, total));
-      const fh = await state.dirHandle.getFileHandle(name, { create: true });
-      const w = await fh.createWritable();
-      await w.write(blob);
-      await w.close();
-      existing.add(name);
-      setRow(row, "saved \u2713 " + fmtBytes(blob.size), 100);
+      existing.add(fname);
+      setRow(row, "saved \u2713 " + fmtBytes(size) + "  \u2192  " + fname, 100);
       done++;
     } catch (e) {
       setRow(row, "error: " + e.message, 0);
@@ -333,7 +328,7 @@ async function downloadItems(items) {
 function addDlRow(it) {
   const el = document.createElement("div"); el.className = "dlrow";
   const t = document.createElement("div");
-  t.className = "dltitle"; t.textContent = it.title || it.page_url || it.url || "video";
+  t.className = "dltitle"; t.textContent = it.title || it.url || "video";
   const bar = document.createElement("div"); bar.className = "dlbar";
   const fill = document.createElement("div"); fill.className = "dlfill";
   bar.appendChild(fill);

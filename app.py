@@ -11,8 +11,11 @@ Vercel Functions. Set the VD_PASS environment variable to a shared access code.
 Leave it empty to run open (anyone with the URL).
 """
 import os
+import re
 import hmac
 import hashlib
+import tempfile
+import shutil
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -21,7 +24,7 @@ from flask import (Flask, request, jsonify, send_from_directory,
                    Response, make_response)
 
 import download as dl
-from streamlib import resolve_stream
+from streamlib import resolve_stream, download_video
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 SEARCH_POOL = 120          # results fetched per site before ranking (same as CLI)
@@ -233,6 +236,50 @@ def img():
     if not u.startswith(("http://", "https://")):
         return jsonify(ok=False, error="bad url"), 400
     return _proxy(u, ref, timeout=30, cap=6 * 1024 * 1024)
+
+
+# --------------------------------------------------------- real video download
+# For the "save to a folder" flow: instead of proxying the resolved URL (which
+# for HLS is only a tiny .m3u8 playlist), let yt-dlp download the actual media
+# -- every HLS segment, concatenated into one file (or the progressive MP4) --
+# then stream that single file back. The browser writes it to the local folder.
+@app.route("/api/download")
+def download():
+    u = (request.args.get("u") or "").strip()
+    ref = (request.args.get("ref") or "").strip() or u
+    name = (request.args.get("name") or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return jsonify(ok=False, error="bad url"), 400
+    base = re.sub(r'[\\/:*?"<>|#]+', " ", name).replace(r"\s+", " ").strip()[:120] or "video"
+    tmpdir = tempfile.mkdtemp(prefix="vdl_")
+    try:
+        filepath, ext = download_video(u, ref, tmpdir)
+    except Exception as e:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return jsonify(ok=False, error=f"download failed: {type(e).__name__}: {e}"), 502
+    size = os.path.getsize(filepath)
+    fname = f"{base}.{ext}"
+
+    def gen():
+        try:
+            with open(filepath, "rb") as f:
+                while True:
+                    chunk = f.read(128 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    mime = {"mp4": "video/mp4", "webm": "video/webm", "ts": "video/mp2t",
+            "m4s": "video/iso.segment"}.get(ext, "application/octet-stream")
+    resp = Response(gen(), mimetype=mime)
+    resp.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+    resp.headers["X-File-Name"] = fname
+    resp.headers["Content-Length"] = str(size)
+    resp.headers["Accept-Ranges"] = "bytes"
+    resp.headers["Cache-Control"] = "private, max-age=0"
+    return resp
 
 
 if __name__ == "__main__":
